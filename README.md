@@ -8,7 +8,7 @@
 
 Выберите любимых артистов и жанры. Слушайте знакомые треки, открывайте новые и меняйте настроение на ходу.
 
-![Версия 3.0.1](https://img.shields.io/badge/release-3.0.1-ccadff?style=flat-square&labelColor=25232e)
+![Версия 3.0.2](https://img.shields.io/badge/release-3.0.2-ccadff?style=flat-square&labelColor=25232e)
 ![Spicetify Custom App](https://img.shields.io/badge/Spicetify-Custom_App-ffac79?style=flat-square&labelColor=25232e)
 ![Русский и английский](https://img.shields.io/badge/интерфейс-RU_·_EN-93e6c6?style=flat-square&labelColor=25232e)
 
@@ -47,7 +47,7 @@
 
 ## Установка
 
-**Скачать QuickWave 3.0.1**　[Windows](https://github.com/stasspasjuk-rgb/QuickWave/releases/download/v3.0.1/QuickWave-Setup.exe) · [macOS](https://github.com/stasspasjuk-rgb/QuickWave/releases/download/v3.0.1/QuickWave-macOS.zip) · [Linux](https://github.com/stasspasjuk-rgb/QuickWave/releases/download/v3.0.1/QuickWave-Linux.zip) · [SHA-256](https://github.com/stasspasjuk-rgb/QuickWave/releases/download/v3.0.1/SHA256SUMS.txt)
+**Скачать QuickWave 3.0.2**　[Windows](https://github.com/stasspasjuk-rgb/QuickWave/releases/download/v3.0.2/QuickWave-Setup.exe) · [macOS](https://github.com/stasspasjuk-rgb/QuickWave/releases/download/v3.0.2/QuickWave-macOS.zip) · [Linux](https://github.com/stasspasjuk-rgb/QuickWave/releases/download/v3.0.2/QuickWave-Linux.zip) · [SHA-256](https://github.com/stasspasjuk-rgb/QuickWave/releases/download/v3.0.2/SHA256SUMS.txt)
 
 ### Windows
 
