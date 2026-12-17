@@ -15,8 +15,24 @@ function Stage($value,$ru,$en){
 function Get-Remote($url){
  Invoke-RestMethod -UseBasicParsing -Uri $url -TimeoutSec 20 -Headers @{'User-Agent'='QuickWave-Setup'}
 }
+# Setup hosts PowerShell directly. Keep hashing and ZIP extraction independent
+# of the script modules installed in the user's PowerShell environment.
+function Get-QuickWaveHash([string]$Path) {
+ $sha=[Security.Cryptography.SHA256]::Create()
+ try {
+   $stream=[IO.File]::OpenRead($Path)
+   try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
+   finally { $stream.Dispose() }
+ } finally { $sha.Dispose() }
+}
+function Unpack-QuickWaveZip([string]$Path,[string]$Destination) {
+ if(!('System.IO.Compression.ZipFile' -as [type])){
+   Add-Type -AssemblyName System.IO.Compression.FileSystem
+ }
+ [IO.Compression.ZipFile]::ExtractToDirectory($Path,$Destination)
+}
 function Check-File($path,$hash){
- if($hash -notmatch '^[0-9a-f]{64}$' -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $hash){throw 'SHA-256 mismatch'}
+ if($hash -notmatch '^[0-9a-f]{64}$' -or (Get-QuickWaveHash $path) -ne $hash){throw 'SHA-256 mismatch'}
 }
 function Invoke-Cli {
  $info=New-Object Diagnostics.ProcessStartInfo
@@ -47,7 +63,7 @@ function Install-Cli {
  $hash=$Matches[1]
  Invoke-WebRequest -UseBasicParsing -TimeoutSec 90 -Uri $asset.browser_download_url -OutFile "$temp\cli.zip"
  Check-File "$temp\cli.zip" $hash
- Expand-Archive -LiteralPath "$temp\cli.zip" -DestinationPath "$temp\cli"
+ Unpack-QuickWaveZip "$temp\cli.zip" "$temp\cli"
  if(!(Test-Path "$temp\cli\spicetify.exe")){throw 'Missing spicetify.exe'}
  $Cancellation.ThrowIfCancellationRequested()
  New-Item -ItemType Directory -Force $cliFolder | Out-Null
@@ -144,7 +160,8 @@ function Invoke-QuickWave {
    if($installed -and $installed -gt $version){throw 'Refusing downgrade'}
    Stage 45 'Проверяем SHA-256' 'Verifying SHA-256'
    Check-File $zip $meta.sha256
-   Expand-Archive -LiteralPath $zip -DestinationPath "$temp\unpacked"
+   Stage 48 'Распаковываем QuickWave' 'Extracting QuickWave'
+   Unpack-QuickWaveZip $zip "$temp\unpacked"
    $source="$temp\unpacked\quickwave"
    foreach($file in $files){if(!(Get-Item "$source\$file").Length){throw "Missing $file"}}
    if((Get-Content "$source\manifest.json" -Raw|ConvertFrom-Json).version -ne $version.ToString()){throw 'Invalid version'}
@@ -175,7 +192,7 @@ function Invoke-QuickWave {
      $xpui="$spotify\Apps\xpui"
      if(!(Test-Path "$xpui\spicetify-routes-quickwave.js") -or
        (Get-Content "$xpui\spicetify-routes-quickwave.json" -Raw|ConvertFrom-Json).version -ne $version.ToString() -or
-       (Get-FileHash "$xpui\Extensions\quickwave\quickwave.js").Hash -ne (Get-FileHash "$app\quickwave.js").Hash){
+       (Get-QuickWaveHash "$xpui\Extensions\quickwave\quickwave.js") -ne (Get-QuickWaveHash "$app\quickwave.js")){
        throw 'Spicetify did not load QuickWave'
      }
    }
@@ -183,7 +200,7 @@ function Invoke-QuickWave {
    if(!$NoRestart){
      Set-QuickWaveProtocol
      $taskName='QuickWave Updater '+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-     if(Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue){
+     if(Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -eq $taskName){
        Stop-ScheduledTask -TaskName $taskName
        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
      }

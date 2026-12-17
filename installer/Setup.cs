@@ -6,7 +6,7 @@ using System.Reflection;
 using System.Windows.Forms;
 using System.Globalization;
 using System.Management.Automation;
-[assembly:AssemblyVersion("3.0.0.0")]
+[assembly:AssemblyVersion("3.0.0.1")]
 [assembly:AssemblyProduct("QuickWave")]
 [assembly:AssemblyTitle("QuickWave Setup")]
 class Setup : Form {
