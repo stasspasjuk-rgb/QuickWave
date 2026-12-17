@@ -13,14 +13,14 @@ $other=@(spicetify config custom_apps | Where-Object {$_ -ne 'quickwave'})
 & $script -Action Remove -NoRestart | Out-Null
 Assert-Result (!(Test-Path "$app\manifest.json")) 'remove'
 & $script -Action Repair -NoRestart -Bundle $Bundle | Out-Null
-Assert-Result ((Read-Version) -eq '3.0.0') 'repair'
+Assert-Result ((Read-Version) -eq '3.0.1') 'repair'
 $bad=Join-Path $root ('bad-'+[guid]::NewGuid())
 New-Item $bad -ItemType Directory|Out-Null
 Copy-Item "$Bundle\release.json" $bad
 Set-Content "$bad\QuickWave-CustomApp.zip" 'invalid'
 try{& $script -Action Repair -NoRestart -Bundle $bad | Out-Null;throw 'Accepted invalid ZIP'}
 catch{if($_.Exception.Message -notmatch 'SHA-256'){throw}}
-Assert-Result ((Read-Version) -eq '3.0.0') 'corrupt download rejected'
+Assert-Result ((Read-Version) -eq '3.0.1') 'corrupt download rejected'
 $before=(Get-FileHash "$app\index.js").Hash
 $cts=New-Object Threading.CancellationTokenSource
 try{

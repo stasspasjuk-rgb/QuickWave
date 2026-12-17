@@ -5,7 +5,7 @@ const code = fs.readFileSync('quickwave/quickwave.js', 'utf8')
 function engine() {
   return new Function(
     code.slice(code.indexOf('{') + 1, code.lastIndexOf('init()')) +
-      'return {rank,remember,defaults,restore,persist,finish,itemTrack,identities,request,collect,hasGenre,withdraw,enqueue,readQueue,bind:s=>S=s}',
+      'return {observe,syncLikes,prediction,rank,remember,defaults,restore,persist,finish,itemTrack,identities,request,collect,hasGenre,withdraw,enqueue,readQueue,bind:s=>S=s}',
   )()
 }
 const { rank, remember, defaults, restore, persist, finish, itemTrack, identities } = engine()
@@ -293,4 +293,95 @@ test('like, dislike, similar, mood, preferred language and skip weights', () => 
   assert.equal(rank(p, [b, a])[0].uri, a.uri)
   p.tracks[a.uri].down = true
   assert.equal(rank(p, [a]).length, 0)
+})
+test('online model generalizes across artists and persists without counting the same save twice', () => {
+  const { observe, prediction, syncLikes } = engine()
+  const p = defaults(),
+    first = track(5),
+    close = { ...track(7), albumId: 'album' },
+    other = { ...track(9), genres: ['rock'] }
+  first.albumId = 'album'
+  assert.equal(syncLikes(p, [first, first]), true)
+  assert.equal(syncLikes(p, [first]), false)
+  assert.equal(p.model.count, 1)
+  assert.ok(prediction(p, close) > prediction(p, other))
+  assert.equal(rank(p, [other, close])[0].uri, close.uri)
+  const liked = prediction(p, close)
+  finish(p, { track: first, ms: 6000, duration: 190000 }, true)
+  assert.ok(prediction(p, close) < liked && prediction(p, close) > 0)
+  finish(p, { track: first, ms: 85000, duration: 190000 }, true)
+  assert.equal(p.model.count, 3)
+  for (let i = 0; i < 8; i++) observe(p, first, 'skip')
+  assert.ok(prediction(p, close) < 0)
+  const store = new Map()
+  store.remove = store.delete.bind(store)
+  persist(store, p)
+  assert.equal(prediction(restore(store), close), prediction(p, close))
+})
+test('privacy, setting changes, repeats, completion and manual feedback', () => {
+  const { observe, prediction } = engine(),
+    p = defaults(),
+    t = track(12)
+  finish(p, { track: t, ms: 4000, duration: 120000, ignore: true }, true)
+  assert.equal(p.model, undefined)
+  finish(p, { track: t, ms: 110000, duration: 120000 }, true)
+  const completion = prediction(p, t)
+  assert.ok(completion > 0)
+  observe(p, t, 'replay')
+  observe(p, t, 'liked')
+  observe(p, t, 'more')
+  assert.ok(prediction(p, t) > completion)
+  const count = p.model.count
+  p.learn = false
+  observe(p, t, 'down')
+  assert.equal(count, p.model.count)
+  assert.equal(prediction(p, t), 0)
+})
+test('Spotify save and quick skip are independent events, private listening stays local to the session', () => {
+  const events = {},
+    store = new Map()
+  store.remove = store.delete.bind(store)
+  store.set('quickwave:profile:v3', JSON.stringify({ ...defaults(), ready: true, auto: false }))
+  let liked = false,
+    now = 4000
+  const raw = (n) => ({ ...track(n), artists: [{ uri: track(n).artistId, name: track(n).artist }] })
+  const player = {
+    data: { item: raw(1) },
+    getDuration: () => 200000,
+    getProgress: () => 0,
+    isPlaying: () => true,
+    getHeart: () => liked,
+    addEventListener: (k, fn) => (events[k] = fn),
+    removeEventListener: () => {},
+  }
+  const env = {
+    Spicetify: { Player: player, LocalStorage: store, Platform: { PlayerAPI: {} }, addToQueue() {} },
+    addEventListener: (k, f) => (events[k] = f),
+    removeEventListener() {},
+  }
+  new Function('globalThis', 'setInterval', 'clearInterval', 'Date', code)(
+    env,
+    (fn, ms) => (events[ms] = fn),
+    () => {},
+    { now: () => now },
+  )
+  liked = true
+  events[850]()
+  events[850]()
+  const api = env.QuickWave
+  assert.equal(api.snapshot().p.model.count, 1)
+  api.feedback('liked')
+  now += 1100
+  liked = false
+  player.data.item = raw(2)
+  events.songchange()
+  assert.equal(api.snapshot().p.tracks[uri(1)].skips, 1)
+  assert.equal(api.snapshot().p.model.count, 3)
+  player.data.isPrivateSession = true
+  liked = true
+  events[850]()
+  assert.equal(api.snapshot().p.model.count, 3)
+  api.reset(false)
+  assert.equal(api.snapshot().p.model, undefined)
+  events.pagehide()
 })

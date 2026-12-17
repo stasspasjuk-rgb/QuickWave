@@ -63,6 +63,7 @@ function QuickWavePage() {
       null,
       h('strong', null, icon('wave', 28), 'QuickWave'),
       btn(p.lang === 'ru' ? 'EN' : 'RU', () => api.settings({ lang: p.lang === 'ru' ? 'en' : 'ru' })),
+      !setup && active && ib('stop', T('Завершить волну', 'End wave'), api.stop),
       !setup && ib('search', T('Волна по песне', 'Track wave'), () => open('search')),
       !setup && ib(full ? 'close' : 'full', T('Во весь экран', 'Full screen'), () => expand(!full)),
     ),
@@ -76,12 +77,7 @@ function QuickWavePage() {
           btn([icon(active && !state.start && playing ? 'pause' : 'play', 48), title], play, 'hero', {
             disabled: busy && state.start,
           }),
-          h(
-            'div',
-            { className: 'chips' },
-            btn([icon('tune'), T('Настроить', 'Tune wave')], tune, 'glass'),
-            active && ib('stop', T('Завершить волну', 'End wave'), api.stop),
-          ),
+          h('div', { className: 'chips' }, btn([icon('tune'), T('Настроить', 'Tune wave')], tune, 'glass')),
           busy && !state.pending && h('div', { className: 'loader' }),
           note && h('p', { role: 'alert' }, note),
           t &&
@@ -140,8 +136,15 @@ function QuickWavePage() {
             h(
               'strong',
               null,
-              panel.label || (panel === 'search' ? T('Волна по песне', 'Track wave') : title),
+              panel.label ||
+                (panel === 'search'
+                  ? T('Волна по песне', 'Track wave')
+                  : T('Настроить Мою волну', 'Tune My Wave')),
             ),
+            panel === 'settings' &&
+              ib('reset', T('Сбросить настройки', 'Reset settings'), () =>
+                api.settings({ ...api.filters(), novelty: 50 }),
+              ),
             ib('close', T('Закрыть', 'Close'), close),
           ),
           panel.action

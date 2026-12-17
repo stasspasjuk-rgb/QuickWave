@@ -44,6 +44,7 @@ function rank(p, pool, queue = [], reject = () => {}) {
       continue
     }
     const signals = {
+      learned: prediction(p, t),
       genre: match ? 7 : 0,
       mood: p.mood !== 'any' && t.mood === p.mood ? 6 : 0,
       language: languages.includes(t.language) ? 5 : languages.includes(t.languageContext) ? 2 : 0,

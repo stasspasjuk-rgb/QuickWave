@@ -55,7 +55,7 @@ function init() {
     }
     emit()
   }
-  function invalidate() {
+  function invalidate(ignoreSkip = true) {
     controller.abort()
     controller = new AbortController()
     pool = []
@@ -64,7 +64,7 @@ function init() {
     diagnostics = []
     if (pending && !pending.direct) stale.push(pending)
     pending = null
-    if (session) session.ignore = true
+    if (session && ignoreSkip) session.ignore = true
   }
   function sample() {
     const t = itemTrack(player.data?.item),
@@ -88,6 +88,7 @@ function init() {
         if (learn && !pick && p.recent.some((x) => x.uri === t.uri) && p.recent.at(-1)?.uri !== t.uri) {
           const r = row(p, t)
           r.replays = (r.replays || 0) + 1
+          observe(p, t, 'replay')
         }
         remember(p, current)
         save()
@@ -118,10 +119,12 @@ function init() {
       Object.assign(session, { now, pos, duration, playing })
     }
     const heart = player.getHeart?.()
-    if (typeof heart === 'boolean' && heart !== !!p.tracks[t.uri]?.saved) {
-      row(p, current).saved = heart
+    if (typeof heart === 'boolean' && (heart || session.heart === true) && savedTrack(p, current, heart)) {
+      cache.delete('library')
+      expires = 0
       save()
     }
+    session.heart = heart
   }
   async function feed() {
     if (busy || Date.now() < retry || (!active && !stale.length)) return
@@ -252,11 +255,12 @@ function init() {
     else if (kind === 'track') p.blocked.push(...identities(current))
     else {
       r[kind] = !r[kind]
+      observe(p, current, r[kind] ? kind : kind === 'down' ? 'undo' : 'unlike')
       if (kind === 'liked' && r.liked) r.down = false
       if (kind === 'down' && r.down) r.liked = false
     }
     const skip = kind === 'artist' || kind === 'track' || (kind === 'down' && r.down)
-    invalidate()
+    invalidate(skip)
     save()
     if (skip && active) launch(seed)
     else void feed()
@@ -275,6 +279,7 @@ function init() {
       storageError = false
       emit()
     } else {
+      delete p.model
       p.tracks = Object.fromEntries(
         Object.values(p.tracks)
           .filter((r) => r.liked || r.down || r.more)
@@ -314,7 +319,42 @@ function init() {
     retry = 0
     void feed()
   }
-  const interval = setInterval(tick, 1200)
+  // Spotify's native save button can change the library without a songchange.
+  // Read only the newest page and deduplicate saves against player samples.
+  let reading = false
+  async function recentLikes() {
+    if (reading || !p.ready || !p.learn || privateSession() || !S.Platform.LibraryAPI?.getTracks) return
+    const signal = controller.signal
+    reading = true
+    try {
+      const data = await request(
+        'library',
+        () =>
+          S.Platform.LibraryAPI.getTracks({
+            limit: 100,
+            offset: 0,
+            sort: { field: 'ADDED_AT', order: 'DESC' },
+          }),
+        signal,
+        55000,
+      )
+      if (
+        !signal.aborted &&
+        p.learn &&
+        !privateSession() &&
+        syncLikes(p, (data.items || data.tracks).map(itemTrack))
+      ) {
+        expires = 0
+        save()
+      }
+    } catch {
+      /* Next library refresh retries without interrupting playback. */
+    } finally {
+      reading = false
+    }
+  }
+  const likesTimer = setInterval(recentLikes, 60000)
+  const interval = setInterval(tick, 850)
   player.addEventListener('songchange', tick)
   player.addEventListener('onplaypause', sample)
   globalThis.addEventListener('online', online)
@@ -322,6 +362,7 @@ function init() {
     'pagehide',
     () => {
       clearInterval(interval)
+      clearInterval(likesTimer)
       controller.abort()
       player.removeEventListener('songchange', tick)
       player.removeEventListener('onplaypause', sample)
@@ -334,6 +375,7 @@ function init() {
     },
     { once: true },
   )
+  if (globalThis.document) void recentLikes()
   if (p.auto)
     check()
       .then((u) => {

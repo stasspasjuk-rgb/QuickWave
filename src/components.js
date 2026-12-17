@@ -1,5 +1,6 @@
 const h = (...args) => Spicetify.React.createElement(...args)
 const icons = {
+  reset: 'M4 10a8 8 0 1 1 1 7M4 4v6h6',
   play: 'M6 4Q6 2 8 3L21 11Q23 12 21 13L8 21Q6 22 6 20Z',
   pause: 'M6 4h4v16H6zM14 4h4v16h-4z',
   tune: 'M3 7h4m4 0h10M3 17h10m4 0h4M7 7a2 2 0 1 0 4 0a2 2 0 1 0-4 0M13 17a2 2 0 1 0 4 0a2 2 0 1 0-4 0',
@@ -47,10 +48,21 @@ function choices(map, value, set, cls = '') {
       const multi = Array.isArray(value),
         on = multi ? value.includes(v) : value === v
       return btn(
-        [label, on && h('span', { key: 'check' }, icon('check', 16))],
+        [
+          cls === 'cards' || cls === 'modes' || cls === 'tiles'
+            ? artwork(v)
+            : cls === 'moods'
+              ? h('i', {
+                  key: 'm',
+                  style: { background: 'linear-gradient(' + moodColors[v].join(',') + ')' },
+                })
+              : null,
+          h('span', { key: 'name' }, label),
+          on && h('span', { key: 'check', className: 'tick' }, icon('check', 14)),
+        ],
         () => set(multi ? toggle(value, v) : v),
         on ? 'on' : '',
-        { key: v, 'aria-pressed': on, style: { '--h': (250 + i * 41) % 360 } },
+        { key: v, 'aria-pressed': on, style: { '--tone': miniatures[v]?.[0] } },
       )
     }),
   )
@@ -90,6 +102,7 @@ function flag(label, checked, change) {
     'label',
     null,
     h('input', { type: 'checkbox', checked: !!checked, onChange: (e) => change(e.target.checked) }),
+    h('span', { className: 'box' }, icon('check', 16)),
     label,
   )
 }

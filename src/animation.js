@@ -48,7 +48,21 @@ function Wave({ uri, playing }) {
   useEffect(() => {
     let alive = true
     audio.current = null
-    hue.current = uri ? ([...uri].reduce((n, c) => n + c.charCodeAt(0), 0) % 100) - 50 : 0
+    hue.current = uri ? ([...uri].reduce((n, c) => n + c.charCodeAt(0), 0) % 72) / 100 : 0
+    if (uri && Spicetify.colorExtractor)
+      Promise.resolve()
+        .then(() => Spicetify.colorExtractor(uri))
+        .then((palette) => {
+          const hex = palette?.VIBRANT || palette?.PROMINENT || Object.values(palette || {})[0]
+          if (!alive || !/^#[0-9a-f]{6}$/i.test(hex)) return
+          const [r, g, b] = hex
+            .slice(1)
+            .match(/../g)
+            .map((x) => parseInt(x, 16))
+          if (Math.max(r, g, b) - Math.min(r, g, b) > 30)
+            hue.current = Math.atan2(Math.sqrt(3) * (g - b), 2 * r - g - b) / 3.4
+        })
+        .catch(() => {})
     if (uri && Spicetify.getAudioData)
       Promise.resolve()
         .then(() => Spicetify.getAudioData(uri))
@@ -62,68 +76,74 @@ function Wave({ uri, playing }) {
   }, [uri])
   useEffect(() => {
     const c = canvas.current,
-      ctx = c.getContext('2d'),
       motion = matchMedia('(prefers-reduced-motion: reduce)')
+    let renderer = createLight(c)
+    if (!renderer) {
+      const fallback = c.nextSibling
+      c.hidden = true
+      fallback.hidden = false
+      renderer = softLight(fallback)
+    }
+    const surface = c.hidden ? c.nextSibling : c
     let frame,
       last = 0,
-      time = 0,
-      color = 0
+      time = 0.45,
+      color = 0,
+      speed = 0,
+      level = 0,
+      visible = true
     function draw(now) {
-      if (document.hidden) return
+      if (document.hidden || !visible) return
       if (!motion.matches) frame = requestAnimationFrame(draw)
-      if (last && now - last < (run.current ? 33 : 85) && !motion.matches) return
-      time += Math.min(100, now - last) * (run.current ? 0.00085 : 0.00018)
+      const dt = last ? Math.min(100, now - last) : 0
+      if (last && dt < (run.current || speed > 0.2 ? 15 : 48)) return
       last = now
-      color += (hue.current - color) * 0.035
-      const w = c.width,
-        H = c.height
-      ctx.clearRect(0, 0, w, H)
+      speed += ((run.current ? 1 : 0.13) - speed) * (1 - Math.exp(-dt / 430))
+      time += dt * 0.00068 * speed
+      const angle = (hue.current - color) * 3.4
+      color += (Math.atan2(Math.sin(angle), Math.cos(angle)) / 3.4) * (1 - Math.exp(-dt / 1900))
       const pos = Spicetify.Player.getProgress() / 1000
-      const beat = atTime(audio.current?.beats, pos)
-      const segment = atTime(audio.current?.segments, pos)
+      const beat = atTime(audio.current?.beats, pos),
+        segment = atTime(audio.current?.segments, pos)
       const power = run.current
         ? waveBeat(pos, beat, segment?.loudness_max, 1) * (0.7 + 0.3 * waveEnergy(pos, segment))
         : 0
-      ctx.globalCompositeOperation = 'lighter'
-      for (let j = 0; j < 4; j++) {
-        const g = ctx.createLinearGradient(0, 0, w, 0)
-        ;[207, 248, 298, 342, 22].forEach((a, i) =>
-          g.addColorStop(i / 4, 'hsl(' + (a + color + 18 * Math.sin(time + j)) + ' 95% 56%)'),
-        )
-        ctx.strokeStyle = g
-        for (let l = 0; l < 36; l++) {
-          const v = l / 35
-          ctx.beginPath()
-          for (let x = 0; x <= w; x += 8) {
-            const u = x / w,
-              phase = u * 6.28 + time * 0.7 + j * 1.35
-            const y =
-              H *
-              (0.49 +
-                (0.19 + power * 0.035) * Math.sin(phase + v * 1.6) +
-                0.09 * Math.cos(phase * 1.7 - time + v) +
-                0.09 * Math.sin(u * 11 + time * 1.2 + j) * (v + 0.3))
-            ctx.lineTo(x, y)
-          }
-          ctx.lineWidth = l === 0 ? 48 : 2.6
-          ctx.globalAlpha = l === 0 ? 0.033 : 0.025 + 0.24 * Math.pow(1 - v, 6)
-          ctx.stroke()
-        }
-      }
+      level += (power - level) * (1 - Math.exp(-dt / 95))
+      renderer.draw(time, level, color)
     }
     const resume = () => {
       cancelAnimationFrame(frame)
       last = 0
       draw(performance.now())
     }
+    const resize = new ResizeObserver(() => {
+      const k = Math.min(0.85, 900 / surface.clientWidth, 620 / surface.clientHeight)
+      surface.width = Math.max(2, Math.round(surface.clientWidth * k))
+      surface.height = Math.max(2, Math.round(surface.clientHeight * k))
+      resume()
+    })
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting
+      resume()
+    })
+    resize.observe(surface)
+    observer.observe(surface)
     document.addEventListener('visibilitychange', resume)
     motion.addEventListener('change', resume)
     resume()
     return () => {
       cancelAnimationFrame(frame)
+      renderer.dispose()
+      observer.disconnect()
+      resize.disconnect()
       document.removeEventListener('visibilitychange', resume)
       motion.removeEventListener('change', resume)
     }
   }, [])
-  return h('canvas', { ref: canvas, width: 1120, height: 620 })
+  return h(
+    'div',
+    { className: 'light', 'aria-hidden': true },
+    h('canvas', { ref: canvas }),
+    h('canvas', { hidden: true }),
+  )
 }

@@ -1,88 +1,144 @@
 using System;
 using System.IO;
-using System.Drawing;
 using System.Threading;
 using System.Reflection;
-using System.Windows.Forms;
+using System.Runtime.InteropServices;
+using System.Windows.Interop;
 using System.Globalization;
 using System.Management.Automation;
-[assembly:AssemblyVersion("3.0.0.1")]
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using Path=System.IO.Path;
+[assembly:AssemblyVersion("3.0.1.0")]
 [assembly:AssemblyProduct("QuickWave")]
 [assembly:AssemblyTitle("QuickWave Setup")]
-class Setup : Form {
-    bool ru=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName=="ru", working, failed;
+[assembly:System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
+class Setup : Window {
+    bool ru=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName=="ru", working, failed, done;
     string action="Install";
-    readonly Label detail=new Label();
-    readonly ProgressBar bar=new ProgressBar();
-    readonly TextBox log=new TextBox();
-    readonly Button install=new Button(), repair=new Button(), remove=new Button(), language=new Button(), cancel=new Button();
+    readonly TextBlock detail,heading,percent;
+    readonly TextBox log;
+    readonly Button install, repair, remove, language, cancel, details;
+    readonly Grid view,meter;
+    readonly ScaleTransform scale;
     CancellationTokenSource cancelSource;
-    readonly Color surface=Color.FromArgb(42,36,59);
     string T(string a,string b){return ru?a:b;}
-    void Place(Control c,int x,int y,int w,int h){
-        c.SetBounds(x,y,w,h);
-        Controls.Add(c);
-        Button b=c as Button;
-        if(b!=null){
-            b.FlatStyle=FlatStyle.Flat;b.FlatAppearance.BorderSize=0;
-            b.BackColor=surface;b.ForeColor=Color.White;b.Cursor=Cursors.Hand;
-        }
+    TElement Part<TElement>(string name) where TElement:FrameworkElement {
+        return (TElement)view.FindName(name);
     }
     void Translate(){
-        language.Text=ru?"EN":"RU";
-        install.Text=failed?T("Повторить","Retry"):T("Установить","Install");
-        repair.Text=T("Восстановить","Repair");remove.Text=T("Удалить","Uninstall");cancel.Text=T("Закрыть","Close");
-        detail.Text=T("Настроим Spicetify, заменим старый помощник обновлений и перезапустим Spotify. Если Spicetify отсутствует, загрузим его с GitHub.",
-            "Set up Spicetify, replace the legacy updater and restart Spotify. Missing Spicetify files will be downloaded from GitHub.");
+        language.Content=ru?"EN":"RU";
+        install.Content=failed?T("Повторить","Retry"):T("Установить QuickWave","Install QuickWave");
+        repair.Content=T("Восстановить","Repair");remove.Content=T("Удалить","Uninstall");
+        cancel.Content=working?T("Отмена","Cancel"):T("Закрыть","Close");
+        details.Content=(log.Visibility==Visibility.Visible?"−  ":"+  ")+T("Журнал установки","Installation log");
+        heading.Text=working?T("Настраиваем QuickWave","Setting up QuickWave"):
+            failed?T("Установка прервана","Setup interrupted"):
+            done?T("Готово","All done"):T("Моя волна в Spotify","My Wave in Spotify");
+        if(!working&&!failed&&!done)detail.Text=T(
+          "Настроим Spicetify и перезапустим Spotify. Если Spicetify ещё нет, загрузим его с GitHub. Старый помощник обновлений QuickWave будет заменён.",
+          "We’ll set up Spicetify, replace QuickWave’s legacy updater and restart Spotify. If needed, we’ll download Spicetify from GitHub.");
     }
-    Setup(string mode){
-        AutoScaleMode=AutoScaleMode.Dpi;
-        Font=new Font("Segoe UI",10);Text="QuickWave   /   3.0.0";
-        ClientSize=new Size(604,464);FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;
-        StartPosition=FormStartPosition.CenterScreen;BackColor=Color.FromArgb(20,16,31);ForeColor=Color.White;
-        Place(new Label {Text="QuickWave",Font=new Font("Segoe UI",24,FontStyle.Bold)},88,23,350,55);
-        Place(language,510,30,62,35);
-        Place(detail,32,93,540,65);Place(bar,32,161,540,9);
-        Place(log,32,190,540,175);log.Multiline=true;log.ReadOnly=true;log.ScrollBars=ScrollBars.Vertical;
-        log.BackColor=surface;log.ForeColor=Color.Lavender;log.BorderStyle=BorderStyle.None;log.Font=new Font("Consolas",9);
-        Place(install,32,388,148,44);Place(repair,188,388,151,44);Place(remove,347,388,105,44);Place(cancel,460,388,112,44);
-        install.BackColor=Color.FromArgb(204,178,255);install.ForeColor=BackColor;
-        language.Click+=delegate{ru=!ru;Translate();};
-        install.Click+=delegate{Begin(failed?action:"Install");};
-        repair.Click+=delegate{Begin("Repair");};
-        remove.Click+=delegate{if(MessageBox.Show(T("Удалить QuickWave из Spotify?","Remove QuickWave from Spotify?"),Text,MessageBoxButtons.YesNo)==DialogResult.Yes)Begin("Remove");};
-        cancel.Click+=delegate{if(!working)Close();else CancelWork();};
-        FormClosing+=(s,e)=>{if(working){e.Cancel=true;CancelWork();}};
-        Translate();
-        if(mode=="quickwave://update"||mode=="quickwave://repair"){
-            action=mode.EndsWith("repair")?"Repair":"Update";
-            Shown+=delegate{if(MessageBox.Show(T("Применить изменения QuickWave и перезапустить Spotify?","Apply QuickWave changes and restart Spotify?"),Text,MessageBoxButtons.OKCancel)==DialogResult.OK)Begin(action);};
+    void Animate(){
+        var canvas=Part<Canvas>("Ribbon");
+        for(int i=0;i<32;i++){
+            double u=i/31.0;
+            var curve=new BezierSegment(new Point(130,-30+u*226),new Point(370,270-u*258),new Point(590,73+u*84),true);
+            var figure=new PathFigure(new Point(-32,145-u*53),new PathSegment[]{curve},false);
+            var path=new System.Windows.Shapes.Path{
+              Data=new PathGeometry(new[]{figure}),Stroke=(Brush)view.Resources["Spectrum"],
+              Opacity=.18+.67*Math.Pow(u,4),StrokeThickness=1.6
+            };
+            canvas.Children.Add(path);
+            if(SystemParameters.ClientAreaAnimation){
+                var ease=new SineEase{EasingMode=EasingMode.EaseInOut};
+                var duration=TimeSpan.FromSeconds(3.6+u*1.6);
+                curve.BeginAnimation(BezierSegment.Point1Property,new PointAnimation(new Point(185,175-u*168),duration){EasingFunction=ease,AutoReverse=true,RepeatBehavior=RepeatBehavior.Forever});
+                curve.BeginAnimation(BezierSegment.Point2Property,new PointAnimation(new Point(406,22+u*204),duration){EasingFunction=ease,AutoReverse=true,RepeatBehavior=RepeatBehavior.Forever});
+            }
         }
     }
-    protected override void OnPaint(PaintEventArgs e){
-        base.OnPaint(e);
-        e.Graphics.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-        using(var brush=new System.Drawing.Drawing2D.LinearGradientBrush(new Point(32,44),new Point(78,55),Color.Plum,Color.Aquamarine))
-        using(var pen=new Pen(brush,4)){
-            e.Graphics.DrawLines(pen,new[]{new Point(32,52),new Point(40,52),new Point(46,37),new Point(55,67),new Point(64,41),new Point(70,52),new Point(78,52)});
+    [StructLayout(LayoutKind.Sequential)] struct RectPx {public int Left,Top,Right,Bottom;}
+    [StructLayout(LayoutKind.Sequential)] struct Monitor {public int Size;public RectPx Display,Work;public int Flags;}
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hwnd,int flag);
+    [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr monitor,ref Monitor data);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd,out RectPx rect);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int cx,int cy,int flags);
+    // Keep the bottom controls reachable when the log expands or the monitor DPI changes.
+    void FitScreen(){
+        var hwnd=new WindowInteropHelper(this).Handle;
+        var source=HwndSource.FromHwnd(hwnd);
+        if(source==null||source.CompositionTarget==null||WindowState==WindowState.Minimized)return;
+        var monitor=new Monitor{Size=Marshal.SizeOf(typeof(Monitor))};
+        RectPx rect;
+        if(!GetMonitorInfo(MonitorFromWindow(hwnd,2),ref monitor)||!GetWindowRect(hwnd,out rect))return;
+        var area=monitor.Work;
+        var dpi=source.CompositionTarget.TransformToDevice;
+        MaxHeight=(area.Bottom-area.Top-20)/dpi.M22;
+        Width=Math.Min(576,(area.Right-area.Left-20)/dpi.M11);
+        int y=Math.Max(area.Top,Math.Min(rect.Top,area.Bottom-(rect.Bottom-rect.Top)-6));
+        int x=Math.Max(area.Left,Math.Min(rect.Left,area.Right-(rect.Right-rect.Left)));
+        if(y!=rect.Top||x!=rect.Left)SetWindowPos(hwnd,IntPtr.Zero,x,y,0,0,0x15);
+    }
+    Setup(string mode){
+        Title="QuickWave Setup";FontFamily=new FontFamily("Segoe UI");FontSize=14;
+        Foreground=Brushes.White;Background=new SolidColorBrush(Color.FromRgb(17,17,22));
+        UseLayoutRounding=true;WindowStartupLocation=WindowStartupLocation.CenterScreen;
+        Width=Math.Min(576,SystemParameters.WorkArea.Width-24);
+        MaxHeight=SystemParameters.WorkArea.Height*.94;
+        SizeToContent=SizeToContent.Height;ResizeMode=ResizeMode.CanMinimize;
+        using(var reader=new StreamReader(Resource("Setup.xaml")))view=(Grid)XamlReader.Parse(reader.ReadToEnd());
+        Content=view;
+        using(var stream=Resource("QuickWave.ico")){
+            var frames=new IconBitmapDecoder(stream,BitmapCreateOptions.PreservePixelFormat,BitmapCacheOption.OnLoad).Frames;
+            Icon=frames[2];Part<Image>("Brand").Source=frames[5];
+        }
+        heading=Part<TextBlock>("Heading");detail=Part<TextBlock>("Detail");percent=Part<TextBlock>("Percent");
+        log=Part<TextBox>("Log");meter=Part<Grid>("Meter");
+        scale=(ScaleTransform)Part<Border>("Progress").RenderTransform;
+        install=Part<Button>("Install");repair=Part<Button>("Repair");remove=Part<Button>("Remove");
+        cancel=Part<Button>("Cancel");language=Part<Button>("Locale");details=Part<Button>("Details");
+        language.Click+=delegate{ru=!ru;Translate();};
+        details.Click+=delegate{log.Visibility=log.IsVisible?Visibility.Collapsed:Visibility.Visible;Translate();};
+        install.Click+=delegate{Begin(failed?action:"Install");};
+        repair.Click+=delegate{Begin("Repair");};
+        remove.Click+=delegate{if(MessageBox.Show(this,T("Удалить QuickWave из Spotify?","Remove QuickWave from Spotify?"),Title,MessageBoxButton.YesNo)==MessageBoxResult.Yes)Begin("Remove");};
+        cancel.Click+=delegate{if(!working)Close();else CancelWork();};
+        Closing+=(s,e)=>{if(working){e.Cancel=true;CancelWork();}};
+        Loaded+=delegate{FitScreen();};
+        SizeChanged+=delegate{Dispatcher.BeginInvoke(new Action(FitScreen));};
+        DpiChanged+=delegate{Dispatcher.BeginInvoke(new Action(FitScreen));};
+        Translate();Animate();
+        if(mode=="quickwave://update"||mode=="quickwave://repair"){
+            action=mode.EndsWith("repair")?"Repair":"Update";
+            ContentRendered+=delegate{if(MessageBox.Show(this,T("Применить изменения QuickWave и перезапустить Spotify?","Apply QuickWave changes and restart Spotify?"),Title,MessageBoxButton.OKCancel)==MessageBoxResult.OK)Begin(action);};
         }
     }
     void CancelWork(){
-        cancelSource.Cancel();cancel.Enabled=false;
-        detail.Text=T("Отменяем после безопасного завершения этапа…","Cancelling after this step…");
+        cancelSource.Cancel();cancel.IsEnabled=false;
+        detail.Text=T("Отменяем после завершения этапа…","Cancelling after this step…");
     }
     void Report(string line){
         if(String.IsNullOrWhiteSpace(line))return;
         if(line.StartsWith("#")){
             int n=line.IndexOf(' '),v;
-            if(n>0&&Int32.TryParse(line.Substring(1,n-1),out v)){bar.Value=v;detail.Text=line.Substring(n+1);}
+            if(n>0&&Int32.TryParse(line.Substring(1,n-1),out v)){
+                scale.BeginAnimation(ScaleTransform.ScaleXProperty,new DoubleAnimation(v/100.0,TimeSpan.FromMilliseconds(280)));
+                percent.Text=v+"%";detail.Text=line.Substring(n+1);
+            }
         }
-        log.AppendText(line+Environment.NewLine);
+        log.AppendText(line+Environment.NewLine);log.ScrollToEnd();
     }
     void Begin(string op){
         working=true;action=op;cancelSource=new CancellationTokenSource();
-        install.Enabled=repair.Enabled=remove.Enabled=language.Enabled=false;
-        bar.Value=0;log.Clear();cancel.Text=T("Отмена","Cancel");
+        install.IsEnabled=repair.IsEnabled=remove.IsEnabled=language.IsEnabled=false;
+        scale.BeginAnimation(ScaleTransform.ScaleXProperty,null);
+        percent.Text="0%";meter.Visibility=Visibility.Visible;log.Clear();Translate();
         var thread=new Thread(new ThreadStart(Run));thread.Start();
     }
     static Stream Resource(string name){return Assembly.GetExecutingAssembly().GetManifestResourceStream(name);}
@@ -102,9 +158,9 @@ class Setup : Form {
             using(var output=new PSDataCollection<PSObject>())
             using(var reader=new StreamReader(Resource("Update.ps1"))){
                 ps.AddScript(reader.ReadToEnd()).AddParameter("Action",action).AddParameter("Bundle",dir)
-                  .AddParameter("Setup",Application.ExecutablePath).AddParameter("Language",ru?"ru":"en")
+                  .AddParameter("Setup",Assembly.GetExecutingAssembly().Location).AddParameter("Language",ru?"ru":"en")
                   .AddParameter("Cancellation",cancelSource.Token);
-                output.DataAdded+=(s,e)=>{var line=Convert.ToString(output[e.Index]);BeginInvoke(new Action(()=>Report(line)));};
+                output.DataAdded+=(s,e)=>{var line=Convert.ToString(output[e.Index]);Dispatcher.BeginInvoke(new Action(()=>Report(line)));};
                 input.Complete();
                 ps.EndInvoke(ps.BeginInvoke<PSObject,PSObject>(input,output));
                 if(ps.HadErrors&&ps.Streams.Error.Count>0)throw new Exception(ps.Streams.Error[0].ToString());
@@ -112,11 +168,10 @@ class Setup : Form {
         }catch(Exception ex){error=ex.GetBaseException().Message;}
         finally{
             try{if(Directory.Exists(dir))Directory.Delete(dir,true);}catch(IOException){}
-            BeginInvoke(new Action(()=>{
+            Dispatcher.BeginInvoke(new Action(()=>{
                 working=false;failed=error!=null;
-                install.Enabled=repair.Enabled=remove.Enabled=language.Enabled=cancel.Enabled=true;
-                Translate();
-                if(error!=null)Report(error);
+                install.IsEnabled=repair.IsEnabled=remove.IsEnabled=language.IsEnabled=cancel.IsEnabled=true;
+                done=!failed; if(error!=null){Report(error);log.Visibility=Visibility.Visible;} Translate();
                 detail.Text=failed?(cancelSource.IsCancellationRequested?T("Отменено","Cancelled"):T("Ошибка. Подробности ниже.","Failed. See the log below.")):
                     (action=="Remove"?T("QuickWave удалён","QuickWave removed"):T("Готово. Откройте QuickWave в Spotify.","Ready. Open QuickWave in Spotify."));
             }));
@@ -126,8 +181,8 @@ class Setup : Form {
         bool first;
         using(var guard=new Mutex(true,@"Local\QuickWaveSetup",out first)){
             if(!first)return;
-            Application.EnableVisualStyles();
-            Application.Run(new Setup(args.Length==1?args[0].TrimEnd('/'):""));
+            AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges",false);
+            new Application().Run(new Setup(args.Length==1?args[0].TrimEnd('/'):""));
         }
     }
 }

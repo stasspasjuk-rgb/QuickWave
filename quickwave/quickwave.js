@@ -70,15 +70,22 @@ function row(p, t) {
   Object.assign(r, stamp(t), { cover: t.cover, at: Date.now() })
   if (typeof t.explicit === 'boolean') r.explicit = t.explicit
   if (t.language) r.language = t.language
+  if (t.albumId) r.albumId = t.albumId
+  if (t.genres?.length) r.genres = t.genres
   return r
 }
 function finish(p, s, allowSkip) {
   if (!s?.ms || !s.duration) return
   const r = row(p, s.track)
   r.ms = (r.ms || 0) + s.ms
-  if (s.ms >= s.duration * 0.75) r.plays = (r.plays || 0) + 1
-  else if (allowSkip && !s.ignore && !s.partial && s.ms < Math.min(20000, s.duration * 0.25))
-    r.skips = (r.skips || 0) + 1
+  if (s.ms >= s.duration * 0.75) {
+    r.plays = (r.plays || 0) + 1
+    observe(p, s.track, 'complete')
+  } else if (allowSkip && !s.ignore && !s.partial) {
+    const early = s.ms < Math.min(20000, s.duration * 0.25)
+    if (early) r.skips = (r.skips || 0) + 1
+    observe(p, s.track, early ? 'skip' : 'lateSkip')
+  }
 }
 function weight(r = {}, learn = true) {
   return (
@@ -90,6 +97,78 @@ function weight(r = {}, learn = true) {
       ? Math.min(4, (r.plays || 0) * 1.2 + (r.replays || 0) * 1.5) - Math.min(6, (r.skips || 0) * 0.8)
       : 0)
   )
+}
+
+// learning
+// Incremental logistic regression. Use only metadata known for this recording.
+// Each learned weight loses half its influence over 400 further observations.
+function traits(t) {
+  const features = []
+  const add = (kind, id, scale) => {
+    if (id) features.push([kind + ':' + id, scale])
+  }
+  add('artist', t.artistId, 1)
+  add('album', t.albumId, 0.64)
+  for (const g of t.genres || []) add('genre', g, 0.52)
+  if (t.mood !== 'any') add('mood', t.mood, 0.35)
+  add('language', t.language, 0.28)
+  add('radio', t.origin, 0.44)
+  return features
+}
+function coefficient(model, key) {
+  const entry = model.weights[key]
+  return entry ? entry.value * Math.pow(0.5, (model.count - entry.at) / 400) : 0
+}
+function probability(model, features) {
+  const sum = features.reduce((n, [k, x]) => n + x * coefficient(model, k), 0)
+  return 1 / (1 + Math.exp(-sum))
+}
+function prediction(p, t) {
+  if (!p.learn || !p.model?.count) return 0
+  return 10 * (probability(p.model, traits(t)) - 0.5)
+}
+const eventStrength = {
+  liked: 1.55,
+  saved: 1.25,
+  more: 1.75,
+  down: -2,
+  skip: -0.4,
+  lateSkip: -0.13,
+  complete: 0.58,
+  replay: 0.85,
+  unlike: -0.7,
+  undo: 0.7,
+}
+function observe(p, t, event) {
+  if (!p.learn || !t || !eventStrength[event]) return
+  const model = (p.model ??= { count: 0, weights: {} })
+  const features = traits(t)
+  if (!features.length) return
+  const strength = eventStrength[event]
+  const gradient = ((strength > 0 ? 1 : 0) - probability(model, features)) * Math.abs(strength)
+  model.count++
+  for (const [k, x] of features) {
+    const value = coefficient(model, k) + gradient * x
+    model.weights[k] = { value: Math.max(-3, Math.min(3, value)), at: model.count }
+  }
+  if (model.count % 100 === 0) {
+    model.weights = Object.fromEntries(
+      Object.entries(model.weights)
+        .sort((a, b) => b[1].at - a[1].at)
+        .slice(0, 3500),
+    )
+  }
+}
+function savedTrack(p, t, saved) {
+  if (!p.learn || !!p.tracks[t.uri]?.saved === saved) return false
+  row(p, t).saved = saved
+  observe(p, t, saved ? 'saved' : 'unlike')
+  return true
+}
+function syncLikes(p, items) {
+  let changed = false
+  for (const t of items) if (t?.uri) changed = savedTrack(p, t, true) || changed
+  return changed
 }
 
 // repeat
@@ -171,6 +250,7 @@ function rank(p, pool, queue = [], reject = () => {}) {
       continue
     }
     const signals = {
+      learned: prediction(p, t),
       genre: match ? 7 : 0,
       mood: p.mood !== 'any' && t.mood === p.mood ? 6 : 0,
       language: languages.includes(t.language) ? 5 : languages.includes(t.languageContext) ? 2 : 0,
@@ -408,6 +488,7 @@ function itemTrack(item) {
     explicit,
     ids: [artistId, ...(artists || []).map((a) => a.uri || a.link).filter(Boolean)],
     language: data.language?.code || (typeof data.language === 'string' ? data.language : null),
+    albumId: data.album?.uri || data.albumOfTrack?.uri || metadata.album_uri,
     isrc: data.external_ids?.isrc || data.isrc || metadata.isrc,
     name: data.name || metadata.title || '',
     artist,
@@ -457,7 +538,7 @@ async function collect(p, round, signal, seed) {
   }[language]
   const learned = Object.values(p.tracks)
     .filter((t) => (p.learn || t.liked || t.more || t.saved) && weight(t, p.learn) > 1 && !t.down)
-    .sort((a, b) => weight(b, p.learn) - weight(a, p.learn))
+    .sort((a, b) => weight(b, p.learn) + prediction(p, b) - weight(a, p.learn) - prediction(p, a))
   const anchors = [
     ...p.artists,
     ...learned.slice(0, 8).map((t) => ({ name: t.artist, id: t.artistId })),
@@ -478,7 +559,8 @@ async function collect(p, round, signal, seed) {
     pool.set(t.uri, merged)
   }
   const jobs = []
-  const related = seed || (round % 2 && learned.length ? learned[round % learned.length].uri : anchor?.id)
+  const related =
+    seed || (round % 2 && learned.length ? learned[Math.floor(round / 2) % learned.length].uri : anchor?.id)
   if (related)
     jobs.push(
       radio(related, signal)
@@ -492,7 +574,9 @@ async function collect(p, round, signal, seed) {
           return groups.filter((group) => group.some((t) => t.uri === seed)).flat()
         })
         .then((rows) =>
-          rows.forEach((t) => add(t, 'Spotify Radio / co-occurrence', { link: seed ? 15 : 5 })),
+          rows.forEach((t) =>
+            add(t, 'Spotify Radio / co-occurrence', { link: seed ? 15 : 5, origin: related }),
+          ),
         ),
     )
   if (!seed) {
@@ -679,7 +763,7 @@ async function checkUpdate() {
   if (!r.ok) throw Error('GitHub')
   const d = await r.json()
   if (!/^v\d+\.\d+\.\d+$/.test(d.tag_name) || d.prerelease || d.draft) return null
-  const installed = [3, 0, 0],
+  const installed = [3, 0, 1],
     v = d.tag_name.slice(1).split('.').map(Number)
   const i = v.findIndex((n, i) => n !== installed[i])
   return i >= 0 && v[i] > installed[i] ? { tag: d.tag_name, notes: d.body?.slice(0, 1600) } : null
@@ -743,7 +827,7 @@ function init() {
     }
     emit()
   }
-  function invalidate() {
+  function invalidate(ignoreSkip = true) {
     controller.abort()
     controller = new AbortController()
     pool = []
@@ -752,7 +836,7 @@ function init() {
     diagnostics = []
     if (pending && !pending.direct) stale.push(pending)
     pending = null
-    if (session) session.ignore = true
+    if (session && ignoreSkip) session.ignore = true
   }
   function sample() {
     const t = itemTrack(player.data?.item),
@@ -776,6 +860,7 @@ function init() {
         if (learn && !pick && p.recent.some((x) => x.uri === t.uri) && p.recent.at(-1)?.uri !== t.uri) {
           const r = row(p, t)
           r.replays = (r.replays || 0) + 1
+          observe(p, t, 'replay')
         }
         remember(p, current)
         save()
@@ -806,10 +891,12 @@ function init() {
       Object.assign(session, { now, pos, duration, playing })
     }
     const heart = player.getHeart?.()
-    if (typeof heart === 'boolean' && heart !== !!p.tracks[t.uri]?.saved) {
-      row(p, current).saved = heart
+    if (typeof heart === 'boolean' && (heart || session.heart === true) && savedTrack(p, current, heart)) {
+      cache.delete('library')
+      expires = 0
       save()
     }
+    session.heart = heart
   }
   async function feed() {
     if (busy || Date.now() < retry || (!active && !stale.length)) return
@@ -940,11 +1027,12 @@ function init() {
     else if (kind === 'track') p.blocked.push(...identities(current))
     else {
       r[kind] = !r[kind]
+      observe(p, current, r[kind] ? kind : kind === 'down' ? 'undo' : 'unlike')
       if (kind === 'liked' && r.liked) r.down = false
       if (kind === 'down' && r.down) r.liked = false
     }
     const skip = kind === 'artist' || kind === 'track' || (kind === 'down' && r.down)
-    invalidate()
+    invalidate(skip)
     save()
     if (skip && active) launch(seed)
     else void feed()
@@ -963,6 +1051,7 @@ function init() {
       storageError = false
       emit()
     } else {
+      delete p.model
       p.tracks = Object.fromEntries(
         Object.values(p.tracks)
           .filter((r) => r.liked || r.down || r.more)
@@ -1002,7 +1091,42 @@ function init() {
     retry = 0
     void feed()
   }
-  const interval = setInterval(tick, 1200)
+  // Spotify's native save button can change the library without a songchange.
+  // Read only the newest page and deduplicate saves against player samples.
+  let reading = false
+  async function recentLikes() {
+    if (reading || !p.ready || !p.learn || privateSession() || !S.Platform.LibraryAPI?.getTracks) return
+    const signal = controller.signal
+    reading = true
+    try {
+      const data = await request(
+        'library',
+        () =>
+          S.Platform.LibraryAPI.getTracks({
+            limit: 100,
+            offset: 0,
+            sort: { field: 'ADDED_AT', order: 'DESC' },
+          }),
+        signal,
+        55000,
+      )
+      if (
+        !signal.aborted &&
+        p.learn &&
+        !privateSession() &&
+        syncLikes(p, (data.items || data.tracks).map(itemTrack))
+      ) {
+        expires = 0
+        save()
+      }
+    } catch {
+      /* Next library refresh retries without interrupting playback. */
+    } finally {
+      reading = false
+    }
+  }
+  const likesTimer = setInterval(recentLikes, 60000)
+  const interval = setInterval(tick, 850)
   player.addEventListener('songchange', tick)
   player.addEventListener('onplaypause', sample)
   globalThis.addEventListener('online', online)
@@ -1010,6 +1134,7 @@ function init() {
     'pagehide',
     () => {
       clearInterval(interval)
+      clearInterval(likesTimer)
       controller.abort()
       player.removeEventListener('songchange', tick)
       player.removeEventListener('onplaypause', sample)
@@ -1022,6 +1147,7 @@ function init() {
     },
     { once: true },
   )
+  if (globalThis.document) void recentLikes()
   if (p.auto)
     check()
       .then((u) => {

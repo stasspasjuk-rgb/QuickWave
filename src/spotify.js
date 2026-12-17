@@ -217,6 +217,7 @@ function itemTrack(item) {
     explicit,
     ids: [artistId, ...(artists || []).map((a) => a.uri || a.link).filter(Boolean)],
     language: data.language?.code || (typeof data.language === 'string' ? data.language : null),
+    albumId: data.album?.uri || data.albumOfTrack?.uri || metadata.album_uri,
     isrc: data.external_ids?.isrc || data.isrc || metadata.isrc,
     name: data.name || metadata.title || '',
     artist,

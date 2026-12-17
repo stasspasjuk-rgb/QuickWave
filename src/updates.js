@@ -5,7 +5,7 @@ async function checkUpdate() {
   if (!r.ok) throw Error('GitHub')
   const d = await r.json()
   if (!/^v\d+\.\d+\.\d+$/.test(d.tag_name) || d.prerelease || d.draft) return null
-  const installed = [3, 0, 0],
+  const installed = [3, 0, 1],
     v = d.tag_name.slice(1).split('.').map(Number)
   const i = v.findIndex((n, i) => n !== installed[i])
   return i >= 0 && v[i] > installed[i] ? { tag: d.tag_name, notes: d.body?.slice(0, 1600) } : null

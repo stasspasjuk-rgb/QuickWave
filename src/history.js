@@ -3,15 +3,22 @@ function row(p, t) {
   Object.assign(r, stamp(t), { cover: t.cover, at: Date.now() })
   if (typeof t.explicit === 'boolean') r.explicit = t.explicit
   if (t.language) r.language = t.language
+  if (t.albumId) r.albumId = t.albumId
+  if (t.genres?.length) r.genres = t.genres
   return r
 }
 function finish(p, s, allowSkip) {
   if (!s?.ms || !s.duration) return
   const r = row(p, s.track)
   r.ms = (r.ms || 0) + s.ms
-  if (s.ms >= s.duration * 0.75) r.plays = (r.plays || 0) + 1
-  else if (allowSkip && !s.ignore && !s.partial && s.ms < Math.min(20000, s.duration * 0.25))
-    r.skips = (r.skips || 0) + 1
+  if (s.ms >= s.duration * 0.75) {
+    r.plays = (r.plays || 0) + 1
+    observe(p, s.track, 'complete')
+  } else if (allowSkip && !s.ignore && !s.partial) {
+    const early = s.ms < Math.min(20000, s.duration * 0.25)
+    if (early) r.skips = (r.skips || 0) + 1
+    observe(p, s.track, early ? 'skip' : 'lateSkip')
+  }
 }
 function weight(r = {}, learn = true) {
   return (

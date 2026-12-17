@@ -4,6 +4,7 @@ for (const [output, modules] of Object.entries({
   quickwave: [
     'preferences',
     'history',
+    'learning',
     'repeat',
     'engine',
     'spotify',
@@ -12,7 +13,7 @@ for (const [output, modules] of Object.entries({
     'updates',
     'controller',
   ],
-  index: ['animation', 'components', 'onboarding', 'settings', 'page'],
+  index: ['light', 'animation', 'art', 'components', 'onboarding', 'settings', 'page'],
 })) {
   let code = modules.map((m) => '// ' + m + '\n' + read('src/' + m + '.js')).join('\n')
   if (output === 'quickwave') code = '(()=>{\n"use strict";\n' + code + '\n})();\n'

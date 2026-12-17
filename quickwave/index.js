@@ -1,3 +1,128 @@
+// light
+// Polar light field. The slow envelope, rays and inner folds share a continuous phase.
+const fieldShader = `
+precision highp float;
+uniform vec2 size;
+uniform float time, energy, shift;
+float sq(float x){return x*x;}
+float petal(float a,float t) {
+  return .11*sin(3.*a+t)+.095*cos(5.*a-.73*t)+.06*sin(2.*a-1.6*t)+.04*cos(8.*a+t*.41);
+}
+void main() {
+  vec2 p=(gl_FragCoord.xy-size*.5)/min(size.y,size.x*.81)*2.;
+  p.x*=.86;
+  float t=time;
+  p+=.045*vec2(sin(t+3.*p.y),cos(t*.8+3.*p.x));
+  float r=length(p);
+  float a=atan(p.y,p.x);
+  float bend=a+.14*sin(4.*r-t)+.1*sin(3.*a+.4*t);
+  float core=.47+petal(bend,t)+.04*energy;
+  float fan=sin(13.*bend+t)+.72*sin(21.*bend-.6*t)+.43*sin(35.*bend+.8*t);
+  float rays=pow(max(0.,.48+.23*fan),5.);
+  float reach=core+.14+.12*pow(.5+.5*sin(9.*bend+t*.72),4.)+rays*(.68+.19*energy);
+  float light=1.-smoothstep(core-.17,reach+.16,r);
+  float halo=exp(-sq(r/(.62+.1*cos(3.*a+t))));
+  float edge=exp(-sq((r-core*.85)/.022))*.18+exp(-sq((r-core*.85)/.065))*.22;
+  float inner=.23+petal(a+.4*r,-t*.77)*.51+.08*cos(a+t*.8);
+  float fold=exp(-sq((r-inner)/.027))*.26+exp(-sq((r-inner)/.08))*.25;
+  float band=p.y+.17*sin(a+.7*t)*r+.08*sin(t*.4);
+  vec3 c=mix(vec3(.96,.034,.07),vec3(1.,.51,.018),smoothstep(.0,.48,band));
+  c=mix(c,vec3(.78,1.,.015),smoothstep(.28,.65,band));
+  float f=length(p+vec2(.10*sin(t*.8),.04*cos(t)));
+  c=mix(vec3(.92,.03,.77),c,smoothstep(.04,.44,f+.055*sin(a*3.+t)));
+  float angle=shift*3.4+.12*sin(t*.71);
+  vec3 axis=vec3(.57735027);
+  c=max(vec3(0.),c*cos(angle)+cross(axis,c)*sin(angle)+axis*dot(axis,c)*(1.-cos(angle)));
+  c+=vec3(.48,.58,.65)*(edge+fold)+.22*vec3(.3,.4,1.)*exp(-sq((r-inner)/.13));
+  c*=.81*light+.22*halo+.085*rays*light;
+  c*=1.-smoothstep(.68,1.08,abs(p.y));
+  c*=1.-smoothstep(.68,1.0,abs(gl_FragCoord.x/size.x*2.-1.));
+  gl_FragColor=vec4(vec3(.061)+c*.83,1.);
+}`
+function createLight(c) {
+  const gl = c.getContext('webgl', { alpha: false, antialias: false, powerPreference: 'low-power' })
+  if (!gl) return null
+  const program = gl.createProgram()
+  for (const [type, code] of [
+    [gl.VERTEX_SHADER, 'attribute vec2 pos;void main(){gl_Position=vec4(pos,0.,1.);}'],
+    [gl.FRAGMENT_SHADER, fieldShader],
+  ]) {
+    const shader = gl.createShader(type)
+    gl.shaderSource(shader, code)
+    gl.compileShader(shader)
+    gl.attachShader(program, shader)
+    gl.deleteShader(shader)
+  }
+  gl.linkProgram(program)
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    gl.deleteProgram(program)
+    return null
+  }
+  gl.useProgram(program)
+  const buffer = gl.createBuffer()
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW)
+  const pos = gl.getAttribLocation(program, 'pos')
+  gl.enableVertexAttribArray(pos)
+  gl.vertexAttribPointer(pos, 2, gl.FLOAT, false, 0, 0)
+  const loc = (name) => gl.getUniformLocation(program, name)
+  const [size, time, energy, shift] = ['size', 'time', 'energy', 'shift'].map(loc)
+  return {
+    draw(t, level, hue) {
+      gl.viewport(0, 0, c.width, c.height)
+      gl.uniform2f(size, c.width, c.height)
+      gl.uniform1f(time, t)
+      gl.uniform1f(energy, level)
+      gl.uniform1f(shift, hue)
+      gl.drawArrays(gl.TRIANGLES, 0, 3)
+    },
+    dispose() {
+      gl.deleteBuffer(buffer)
+      gl.deleteProgram(program)
+    },
+  }
+}
+// Canvas fallback for hardware acceleration disabled in Spotify.
+function softLight(c) {
+  const ctx = c.getContext('2d')
+  return {
+    draw(t, level, hue) {
+      const w = c.width,
+        h = c.height,
+        s = Math.min(w * 0.8, h)
+      ctx.clearRect(0, 0, w, h)
+      ctx.save()
+      ctx.translate(w / 2, h / 2)
+      ctx.scale(s * 0.61, s * 0.5)
+      const g = ctx.createLinearGradient(0, -0.7, 0, 0.7)
+      ;['#bde51b', '#ff8810', '#f50a37', '#fa0bc9', '#ff3130', '#bb0709'].forEach((col, i) =>
+        g.addColorStop(i / 5, col),
+      )
+      ctx.fillStyle = g
+      for (let j = 0; j < 16; j++) {
+        ctx.beginPath()
+        for (let i = 0; i < 320; i++) {
+          const a = (i * Math.PI) / 160
+          const r =
+            0.31 +
+            0.018 * j +
+            0.096 * Math.sin(3 * a + t) +
+            0.058 * Math.cos(5 * a - t) +
+            0.05 * level +
+            0.025 * j * Math.pow(0.5 + 0.5 * Math.sin(14 * a + 0.5 * t), 14)
+          ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r)
+        }
+        ctx.closePath()
+        ctx.globalAlpha = 0.13
+        ctx.fill()
+      }
+      ctx.restore()
+      c.style.filter = 'blur(12px) hue-rotate(' + hue * 180 + 'deg)'
+    },
+    dispose() {},
+  }
+}
+
 // animation
 function waveEnergy(position, segment) {
   if (!segment) return 0
@@ -49,7 +174,21 @@ function Wave({ uri, playing }) {
   useEffect(() => {
     let alive = true
     audio.current = null
-    hue.current = uri ? ([...uri].reduce((n, c) => n + c.charCodeAt(0), 0) % 100) - 50 : 0
+    hue.current = uri ? ([...uri].reduce((n, c) => n + c.charCodeAt(0), 0) % 72) / 100 : 0
+    if (uri && Spicetify.colorExtractor)
+      Promise.resolve()
+        .then(() => Spicetify.colorExtractor(uri))
+        .then((palette) => {
+          const hex = palette?.VIBRANT || palette?.PROMINENT || Object.values(palette || {})[0]
+          if (!alive || !/^#[0-9a-f]{6}$/i.test(hex)) return
+          const [r, g, b] = hex
+            .slice(1)
+            .match(/../g)
+            .map((x) => parseInt(x, 16))
+          if (Math.max(r, g, b) - Math.min(r, g, b) > 30)
+            hue.current = Math.atan2(Math.sqrt(3) * (g - b), 2 * r - g - b) / 3.4
+        })
+        .catch(() => {})
     if (uri && Spicetify.getAudioData)
       Promise.resolve()
         .then(() => Spicetify.getAudioData(uri))
@@ -63,75 +202,198 @@ function Wave({ uri, playing }) {
   }, [uri])
   useEffect(() => {
     const c = canvas.current,
-      ctx = c.getContext('2d'),
       motion = matchMedia('(prefers-reduced-motion: reduce)')
+    let renderer = createLight(c)
+    if (!renderer) {
+      const fallback = c.nextSibling
+      c.hidden = true
+      fallback.hidden = false
+      renderer = softLight(fallback)
+    }
+    const surface = c.hidden ? c.nextSibling : c
     let frame,
       last = 0,
-      time = 0,
-      color = 0
+      time = 0.45,
+      color = 0,
+      speed = 0,
+      level = 0,
+      visible = true
     function draw(now) {
-      if (document.hidden) return
+      if (document.hidden || !visible) return
       if (!motion.matches) frame = requestAnimationFrame(draw)
-      if (last && now - last < (run.current ? 33 : 85) && !motion.matches) return
-      time += Math.min(100, now - last) * (run.current ? 0.00085 : 0.00018)
+      const dt = last ? Math.min(100, now - last) : 0
+      if (last && dt < (run.current || speed > 0.2 ? 15 : 48)) return
       last = now
-      color += (hue.current - color) * 0.035
-      const w = c.width,
-        H = c.height
-      ctx.clearRect(0, 0, w, H)
+      speed += ((run.current ? 1 : 0.13) - speed) * (1 - Math.exp(-dt / 430))
+      time += dt * 0.00068 * speed
+      const angle = (hue.current - color) * 3.4
+      color += (Math.atan2(Math.sin(angle), Math.cos(angle)) / 3.4) * (1 - Math.exp(-dt / 1900))
       const pos = Spicetify.Player.getProgress() / 1000
-      const beat = atTime(audio.current?.beats, pos)
-      const segment = atTime(audio.current?.segments, pos)
+      const beat = atTime(audio.current?.beats, pos),
+        segment = atTime(audio.current?.segments, pos)
       const power = run.current
         ? waveBeat(pos, beat, segment?.loudness_max, 1) * (0.7 + 0.3 * waveEnergy(pos, segment))
         : 0
-      ctx.globalCompositeOperation = 'lighter'
-      for (let j = 0; j < 4; j++) {
-        const g = ctx.createLinearGradient(0, 0, w, 0)
-        ;[207, 248, 298, 342, 22].forEach((a, i) =>
-          g.addColorStop(i / 4, 'hsl(' + (a + color + 18 * Math.sin(time + j)) + ' 95% 56%)'),
-        )
-        ctx.strokeStyle = g
-        for (let l = 0; l < 36; l++) {
-          const v = l / 35
-          ctx.beginPath()
-          for (let x = 0; x <= w; x += 8) {
-            const u = x / w,
-              phase = u * 6.28 + time * 0.7 + j * 1.35
-            const y =
-              H *
-              (0.49 +
-                (0.19 + power * 0.035) * Math.sin(phase + v * 1.6) +
-                0.09 * Math.cos(phase * 1.7 - time + v) +
-                0.09 * Math.sin(u * 11 + time * 1.2 + j) * (v + 0.3))
-            ctx.lineTo(x, y)
-          }
-          ctx.lineWidth = l === 0 ? 48 : 2.6
-          ctx.globalAlpha = l === 0 ? 0.033 : 0.025 + 0.24 * Math.pow(1 - v, 6)
-          ctx.stroke()
-        }
-      }
+      level += (power - level) * (1 - Math.exp(-dt / 95))
+      renderer.draw(time, level, color)
     }
     const resume = () => {
       cancelAnimationFrame(frame)
       last = 0
       draw(performance.now())
     }
+    const resize = new ResizeObserver(() => {
+      const k = Math.min(0.85, 900 / surface.clientWidth, 620 / surface.clientHeight)
+      surface.width = Math.max(2, Math.round(surface.clientWidth * k))
+      surface.height = Math.max(2, Math.round(surface.clientHeight * k))
+      resume()
+    })
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting
+      resume()
+    })
+    resize.observe(surface)
+    observer.observe(surface)
     document.addEventListener('visibilitychange', resume)
     motion.addEventListener('change', resume)
     resume()
     return () => {
       cancelAnimationFrame(frame)
+      renderer.dispose()
+      observer.disconnect()
+      resize.disconnect()
       document.removeEventListener('visibilitychange', resume)
       motion.removeEventListener('change', resume)
     }
   }, [])
-  return h('canvas', { ref: canvas, width: 1120, height: 620 })
+  return h(
+    'div',
+    { className: 'light', 'aria-hidden': true },
+    h('canvas', { ref: canvas }),
+    h('canvas', { hidden: true }),
+  )
+}
+
+// art
+// Original two-tone miniatures in a shared 64-unit grid.
+const miniatures = {
+  pop: [
+    '#a93e7e',
+    'M31 2Q35 26 58 30Q35 34 31 60Q27 35 4 30Q27 26 31 2Z',
+    'M52 2L55 10L63 13L55 16L52 24L49 16L41 13L49 10Z',
+  ],
+  rap: [
+    '#a04f31',
+    'M12 38L29 21L44 36L24 52Q14 58 8 52Q3 46 12 38Z',
+    'M27 21A16 16 0 1 1 44 38ZM14 38L24 48L21 51L11 41Z',
+  ],
+  'hip hop': [
+    '#5645ba',
+    'M4 20H60V53H4ZM12 10H52V17H47V14H17V17H12Z',
+    'M10 37A9 9 0 1 0 28 37A9 9 0 1 0 10 37M36 37A9 9 0 1 0 54 37A9 9 0 1 0 36 37',
+  ],
+  rock: [
+    '#b33641',
+    'M21 25Q29 19 39 28Q47 37 39 43C32 45 38 59 19 59C-1 59 0 35 13 34Q22 34 21 25Z',
+    'M25 35L46 13L47 8L57 2L63 8L57 18L52 19L30 40ZM13 44L17 40L25 48L21 52Z',
+  ],
+  electronic: [
+    '#255caa',
+    'M3 28H9V40H3ZM13 15H19V51H13ZM23 6H29V59H23ZM33 24H39V44H33ZM43 13H49V53H43ZM53 26H59V39H53Z',
+    'M3 30H9V40H3ZM13 30H19V51H13ZM23 30H29V59H23ZM33 30H39V44H33ZM43 30H49V53H43ZM53 30H59V39H53Z',
+  ],
+  phonk: [
+    '#713da3',
+    'M4 39L14 19Q32 13 50 19L60 39V54H49V49H15V54H4Z',
+    'M13 31L19 22H45L51 31ZM9 36L23 38V43L10 41ZM55 36L41 38V43L54 41Z',
+  ],
+  indie: [
+    '#337564',
+    'M32 20C14 -9 0 24 20 30C-9 37 15 64 28 44C34 74 61 48 43 37C74 32 51 3 39 23Q36 14 32 20Z',
+    'M24 32A8 8 0 1 0 40 32A8 8 0 1 0 24 32',
+  ],
+  jazz: [
+    '#936425',
+    'M3 29H30Q46 27 56 12V55Q46 40 30 39H3ZM11 18H16V28H11ZM20 18H25V28H20ZM29 18H34V28H29Z',
+    'M51 34Q51 11 57 11Q63 11 63 34Q63 56 57 56Q51 56 51 34Z',
+  ],
+  metal: ['#525974', 'M3 9L28 28L32 6L36 28L61 9L46 43L42 31L32 60L22 31L18 43Z', 'M32 6L36 28L61 9L32 45Z'],
+  classical: [
+    '#805297',
+    'M6 9H58V55H6Z',
+    'M13 9H19V35H16V55H14V35H13ZM23 9H29V35H26V55H24V35H23ZM38 9H44V35H41V55H39V35H38ZM48 9H54V35H51V55H49V35H48ZM31 35H33V55H31Z',
+  ],
+  alternative: ['#336f8b', 'M32 3L62 56H2ZM32 22L17 47H47Z', 'M32 22L47 47H17Z'],
+  soul: [
+    '#ac415f',
+    'M32 56C19 45 2 34 4 19C6 3 26 4 32 18C38 4 58 3 60 19C62 34 45 45 32 56Z',
+    'M32 56V18C38 4 58 3 60 19C62 34 45 45 32 56Z',
+  ],
+  'r&b': [
+    '#534b9b',
+    'M46 8A27 27 0 1 0 57 49Q17 46 46 8Z',
+    'M48 13L51 24L62 27L51 30L48 41L45 30L34 27L45 24Z',
+  ],
+  dance: [
+    '#8e3b91',
+    'M6 32A26 26 0 1 0 58 32A26 26 0 1 0 6 32',
+    'M8 30H56V34H8ZM30 6H34V58H30ZM13 16H51V19H13ZM13 45H51V48H13ZM19 10H22V54H19ZM42 10H45V54H42Z',
+  ],
+  folk: [
+    '#657337',
+    'M28 52Q1 44 10 15Q37 17 28 52ZM34 38Q28 9 56 5Q64 31 34 38Z',
+    'M28 59L31 34L34 59ZM36 54Q40 35 59 37Q58 54 36 54Z',
+  ],
+  house: [
+    '#286b79',
+    'M4 29L32 4L60 29V56H4Z',
+    'M15 35A17 17 0 1 0 49 35A17 17 0 1 0 15 35M27 35A5 5 0 1 0 37 35A5 5 0 1 0 27 35',
+  ],
+  familiar: ['#fb3556'],
+  balance: [
+    '#69daff',
+    'M4 32A20 20 0 1 0 44 32A20 20 0 1 0 4 32',
+    'M20 32A20 20 0 1 0 60 32A20 20 0 1 0 20 32',
+  ],
+  discovery: ['#ffc124'],
+}
+function artwork(v) {
+  const [color, shape, accent] = miniatures[v]
+  const [, main, facet] = shape ? miniatures[v] : miniatures[v === 'familiar' ? 'soul' : 'pop']
+  const id = 'qw-g-' + v.replace(/[^a-z]/g, '')
+  return h(
+    'svg',
+    { key: 'art', className: 'art', viewBox: '0 0 64 64', 'aria-hidden': true },
+    h(
+      'defs',
+      null,
+      h(
+        'linearGradient',
+        { id, x1: '10%', y1: '0%', x2: '85%', y2: '100%' },
+        h('stop', { offset: '0%', stopColor: '#fff' }),
+        h('stop', { offset: '54%', stopColor: 'var(--ink,' + color + ')' }),
+        h('stop', { offset: '100%', stopColor: color }),
+      ),
+    ),
+    h('path', { d: main, fill: 'url(#' + id + ')', fillRule: 'evenodd' }),
+    h('path', { d: facet, fill: color, fillRule: 'evenodd', opacity: 0.8 }),
+  )
+}
+const moodColors = {
+  any: ['#ffaf55', '#ef4ccb'],
+  upbeat: ['#ffb41c', '#e7360d'],
+  happy: ['#e1f315', '#24bf38'],
+  calm: ['#10dcb8', '#0186d4'],
+  sad: ['#248bff', '#571cdb'],
+  energy: ['#ff7954', '#e10a38'],
+  romance: ['#ffabba', '#e33992'],
+  focus: ['#d4afff', '#7356d7'],
 }
 
 // components
 const h = (...args) => Spicetify.React.createElement(...args)
 const icons = {
+  reset: 'M4 10a8 8 0 1 1 1 7M4 4v6h6',
   play: 'M6 4Q6 2 8 3L21 11Q23 12 21 13L8 21Q6 22 6 20Z',
   pause: 'M6 4h4v16H6zM14 4h4v16h-4z',
   tune: 'M3 7h4m4 0h10M3 17h10m4 0h4M7 7a2 2 0 1 0 4 0a2 2 0 1 0-4 0M13 17a2 2 0 1 0 4 0a2 2 0 1 0-4 0',
@@ -179,10 +441,21 @@ function choices(map, value, set, cls = '') {
       const multi = Array.isArray(value),
         on = multi ? value.includes(v) : value === v
       return btn(
-        [label, on && h('span', { key: 'check' }, icon('check', 16))],
+        [
+          cls === 'cards' || cls === 'modes' || cls === 'tiles'
+            ? artwork(v)
+            : cls === 'moods'
+              ? h('i', {
+                  key: 'm',
+                  style: { background: 'linear-gradient(' + moodColors[v].join(',') + ')' },
+                })
+              : null,
+          h('span', { key: 'name' }, label),
+          on && h('span', { key: 'check', className: 'tick' }, icon('check', 14)),
+        ],
         () => set(multi ? toggle(value, v) : v),
         on ? 'on' : '',
-        { key: v, 'aria-pressed': on, style: { '--h': (250 + i * 41) % 360 } },
+        { key: v, 'aria-pressed': on, style: { '--tone': miniatures[v]?.[0] } },
       )
     }),
   )
@@ -222,6 +495,7 @@ function flag(label, checked, change) {
     'label',
     null,
     h('input', { type: 'checkbox', checked: !!checked, onChange: (e) => change(e.target.checked) }),
+    h('span', { className: 'box' }, icon('check', 16)),
     label,
   )
 }
@@ -438,7 +712,7 @@ function Settings({ api, state, T, open }) {
   return h(
     'div',
     null,
-    btn(T('Сбросить настройки', 'Reset settings'), () => set({ ...api.filters(), novelty: 50 }), 'on'),
+
     section(
       T('Настроение', 'Mood'),
       choices(
@@ -454,6 +728,7 @@ function Settings({ api, state, T, open }) {
         },
         p.mood,
         (mood) => set({ mood }),
+        'moods',
       ),
     ),
     section(
@@ -466,16 +741,18 @@ function Settings({ api, state, T, open }) {
         },
         p.mode,
         (mode) => set({ mode }),
+        'modes',
       ),
     ),
     section(
       T('Жанры', 'Genres'),
-      choices(genres(T), p.genres, (genres) => set({ genres })),
+      choices(genres(T), p.genres, (genres) => set({ genres }), 'tiles'),
     ),
     section(
       T('Язык песен', 'Song language'),
       choices(languages, p.languages, (languages) => set({ languages })),
     ),
+    btn(T('Сбросить настройки', 'Reset settings'), () => set({ ...api.filters(), novelty: 50 }), 'on'),
     section(
       T('Музыкальные предпочтения', 'Music preferences'),
       btn(T('Изменить музыкальные предпочтения', 'Edit music preferences'), () => open('edit')),
@@ -500,7 +777,11 @@ function Settings({ api, state, T, open }) {
     (p.banned.length > 0 || p.blocked.length > 0) &&
       confirmAction(T('Снять блокировки', 'Clear blocks'), () => set({ banned: [], blocked: [] })),
     section(
-      'QuickWave 3.0.0',
+      'QuickWave 3.0.1',
+      flag(T('Учиться на прослушиваниях Spotify', 'Learn from Spotify playback'), p.learn, (learn) =>
+        set({ learn }),
+      ),
+      p.learn && h('p', null, T('Сигналов для обучения · ', 'Learning signals · ') + (p.model?.count || 0)),
       flag(T('Проверять обновления', 'Check automatically'), p.auto, (auto) => set({ auto })),
       btn(T('Проверить сейчас', 'Check now'), async () => {
         try {
@@ -608,6 +889,7 @@ function QuickWavePage() {
       null,
       h('strong', null, icon('wave', 28), 'QuickWave'),
       btn(p.lang === 'ru' ? 'EN' : 'RU', () => api.settings({ lang: p.lang === 'ru' ? 'en' : 'ru' })),
+      !setup && active && ib('stop', T('Завершить волну', 'End wave'), api.stop),
       !setup && ib('search', T('Волна по песне', 'Track wave'), () => open('search')),
       !setup && ib(full ? 'close' : 'full', T('Во весь экран', 'Full screen'), () => expand(!full)),
     ),
@@ -621,12 +903,7 @@ function QuickWavePage() {
           btn([icon(active && !state.start && playing ? 'pause' : 'play', 48), title], play, 'hero', {
             disabled: busy && state.start,
           }),
-          h(
-            'div',
-            { className: 'chips' },
-            btn([icon('tune'), T('Настроить', 'Tune wave')], tune, 'glass'),
-            active && ib('stop', T('Завершить волну', 'End wave'), api.stop),
-          ),
+          h('div', { className: 'chips' }, btn([icon('tune'), T('Настроить', 'Tune wave')], tune, 'glass')),
           busy && !state.pending && h('div', { className: 'loader' }),
           note && h('p', { role: 'alert' }, note),
           t &&
@@ -685,8 +962,15 @@ function QuickWavePage() {
             h(
               'strong',
               null,
-              panel.label || (panel === 'search' ? T('Волна по песне', 'Track wave') : title),
+              panel.label ||
+                (panel === 'search'
+                  ? T('Волна по песне', 'Track wave')
+                  : T('Настроить Мою волну', 'Tune My Wave')),
             ),
+            panel === 'settings' &&
+              ib('reset', T('Сбросить настройки', 'Reset settings'), () =>
+                api.settings({ ...api.filters(), novelty: 50 }),
+              ),
             ib('close', T('Закрыть', 'Close'), close),
           ),
           panel.action

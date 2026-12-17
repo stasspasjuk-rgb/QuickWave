@@ -33,7 +33,7 @@ function Settings({ api, state, T, open }) {
   return h(
     'div',
     null,
-    btn(T('Сбросить настройки', 'Reset settings'), () => set({ ...api.filters(), novelty: 50 }), 'on'),
+
     section(
       T('Настроение', 'Mood'),
       choices(
@@ -49,6 +49,7 @@ function Settings({ api, state, T, open }) {
         },
         p.mood,
         (mood) => set({ mood }),
+        'moods',
       ),
     ),
     section(
@@ -61,16 +62,18 @@ function Settings({ api, state, T, open }) {
         },
         p.mode,
         (mode) => set({ mode }),
+        'modes',
       ),
     ),
     section(
       T('Жанры', 'Genres'),
-      choices(genres(T), p.genres, (genres) => set({ genres })),
+      choices(genres(T), p.genres, (genres) => set({ genres }), 'tiles'),
     ),
     section(
       T('Язык песен', 'Song language'),
       choices(languages, p.languages, (languages) => set({ languages })),
     ),
+    btn(T('Сбросить настройки', 'Reset settings'), () => set({ ...api.filters(), novelty: 50 }), 'on'),
     section(
       T('Музыкальные предпочтения', 'Music preferences'),
       btn(T('Изменить музыкальные предпочтения', 'Edit music preferences'), () => open('edit')),
@@ -95,7 +98,11 @@ function Settings({ api, state, T, open }) {
     (p.banned.length > 0 || p.blocked.length > 0) &&
       confirmAction(T('Снять блокировки', 'Clear blocks'), () => set({ banned: [], blocked: [] })),
     section(
-      'QuickWave 3.0.0',
+      'QuickWave 3.0.1',
+      flag(T('Учиться на прослушиваниях Spotify', 'Learn from Spotify playback'), p.learn, (learn) =>
+        set({ learn }),
+      ),
+      p.learn && h('p', null, T('Сигналов для обучения · ', 'Learning signals · ') + (p.model?.count || 0)),
       flag(T('Проверять обновления', 'Check automatically'), p.auto, (auto) => set({ auto })),
       btn(T('Проверить сейчас', 'Check now'), async () => {
         try {

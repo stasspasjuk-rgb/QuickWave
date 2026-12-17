@@ -27,7 +27,7 @@ async function collect(p, round, signal, seed) {
   }[language]
   const learned = Object.values(p.tracks)
     .filter((t) => (p.learn || t.liked || t.more || t.saved) && weight(t, p.learn) > 1 && !t.down)
-    .sort((a, b) => weight(b, p.learn) - weight(a, p.learn))
+    .sort((a, b) => weight(b, p.learn) + prediction(p, b) - weight(a, p.learn) - prediction(p, a))
   const anchors = [
     ...p.artists,
     ...learned.slice(0, 8).map((t) => ({ name: t.artist, id: t.artistId })),
@@ -48,7 +48,8 @@ async function collect(p, round, signal, seed) {
     pool.set(t.uri, merged)
   }
   const jobs = []
-  const related = seed || (round % 2 && learned.length ? learned[round % learned.length].uri : anchor?.id)
+  const related =
+    seed || (round % 2 && learned.length ? learned[Math.floor(round / 2) % learned.length].uri : anchor?.id)
   if (related)
     jobs.push(
       radio(related, signal)
@@ -62,7 +63,9 @@ async function collect(p, round, signal, seed) {
           return groups.filter((group) => group.some((t) => t.uri === seed)).flat()
         })
         .then((rows) =>
-          rows.forEach((t) => add(t, 'Spotify Radio / co-occurrence', { link: seed ? 15 : 5 })),
+          rows.forEach((t) =>
+            add(t, 'Spotify Radio / co-occurrence', { link: seed ? 15 : 5, origin: related }),
+          ),
         ),
     )
   if (!seed) {
