@@ -1,0 +1,113 @@
+<!doctype html><meta charset="utf-8" />
+<title>QuickWave browser smoke test</title>
+<link rel="stylesheet" href="../quickwave/style.css" />
+<div id="app"></div>
+<output>RUNNING</output>
+<script src="react.js"></script>
+<script src="dom.js"></script>
+<script>
+  const out = document.querySelector('output')
+  window.onerror = (m) => {
+    out.textContent = 'FAIL ' + m
+  }
+  window.onunhandledrejection = (e) => {
+    out.textContent = 'FAIL ' + e.reason
+  }
+  const events = {},
+    store = new Map([['quickwave:profile:v3', '{"lang":"en","auto":false}']])
+  store.remove = store.delete.bind(store)
+  const track = (i) => ({
+    uri: 'spotify:track:' + String(i).padStart(22, 0),
+    name: 'Record ' + i,
+    explicit: false,
+    artists: [artist(i)],
+  })
+  const artist = (i) => ({
+    uri: 'spotify:artist:' + String(i).padStart(22, 0),
+    name: 'Test artist ' + i,
+    genres: ['pop'],
+  })
+  let id = 0
+  const Player = {
+    addEventListener: (k, f) => (events[k] = f),
+    removeEventListener() {},
+    isPlaying: () => !!Player.data.item,
+    getDuration: () => 200000,
+    getProgress: () => 5000,
+    data: {},
+    playUri: async (uri) => {
+      Player.data.item = track(+uri.split(':')[2])
+      events.songchange()
+    },
+  }
+  window.Spicetify = {
+    React,
+    ReactDOM,
+    Player,
+    LocalStorage: store,
+    Queue: { nextTracks: [] },
+    addToQueue: async () => {},
+    CosmosAsync: {
+      get: async (url) => {
+        if (url.includes('type=artist')) return { artists: { items: [artist(++id)] } }
+        if (url.includes('type=track'))
+          return { tracks: { items: [track(1), track(2), track(3), track(4), track(5)] } }
+        return { items: [] }
+      },
+    },
+    Platform: {
+      PlayerAPI: { getQueue: async () => ({ queued: [] }) },
+      LibraryAPI: { getTracks: async () => ({ items: [track(2)] }) },
+    },
+  }
+</script>
+<script src="../quickwave/quickwave.js"></script>
+<script src="../quickwave/index.js"></script>
+<script>
+  ReactDOM.createRoot(document.querySelector('#app')).render(render())
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+  const el = (s) => document.querySelector(s)
+  const check = (x, msg) => {
+    if (!x) throw Error(msg)
+  }
+  async function until(fn) {
+    for (let i = 0; i < 500; i++) {
+      if (fn()) return
+      await wait(50)
+    }
+    throw Error('timeout ' + fn)
+  }
+  async function click(s) {
+    await until(() => el(s))
+    el(s).click()
+    await wait(60)
+  }
+  async function test() {
+    await until(() => el('.artists button'))
+    check(el('footer button').disabled, 'minimum')
+    // Select quickly while related-artist requests are still pending.
+    for (let i = 1; i <= 3; i++) await click('.artists button:nth-child(' + i + ')')
+    check(!el('footer button').disabled, 'three artists')
+    await click('footer button')
+    await click('.cards button')
+    await click('footer .primary')
+    await click('footer .primary')
+    await until(() => el('.now'))
+    check(QuickWave.snapshot().p.favorites[0] === 'pop', 'genre')
+    await click('header button:last-child')
+    check(el('.expanded progress'), 'fullscreen')
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await wait(100)
+    check(!el('.expanded'), 'escape')
+    await click('.glass')
+    await click('aside section button:nth-child(2)')
+    check(QuickWave.snapshot().p.mood === 'upbeat', 'settings')
+    await click('aside > div > button')
+    check(QuickWave.snapshot().p.mood === 'any', 'defaults')
+    await click('aside > div > .chips:last-child button:last-child')
+    await click('aside .danger')
+    check(el('.setup') && !QuickWave.snapshot().p.ready, 'reset')
+    out.textContent = 'PASS'
+  }
+  test()
+</script>

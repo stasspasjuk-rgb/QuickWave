@@ -1,0 +1,30 @@
+name: Build QuickWave
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node build.mjs
+      - run: node --test tests/*.mjs
+      - run: git diff --exit-code -- quickwave
+      - run: ./installer/release.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QuickWave
+          path: dist/
+          if-no-files-found: error
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh -n install.sh

@@ -1,0 +1,3 @@
+dist/
+tests/react.js
+tests/dom.js

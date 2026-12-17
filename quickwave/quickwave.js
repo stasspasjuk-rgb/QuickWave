@@ -1,610 +1,1044 @@
-(() => {
-  "use strict";
+(()=>{
+"use strict";
+// preferences
+const key = 'quickwave:profile:v3',
+  oldKey = 'quickwave:profile:v1'
+const filters = () => ({ mood: 'any', genres: [], mode: 'balance', languages: [] })
+function defaults() {
+  return {
+    ...filters(),
+    artists: [],
+    favorites: [],
+    preferred: [],
+    novelty: 50,
+    explicit: false,
+    learn: true,
+    auto: true,
+    ready: false,
+    lang: globalThis.navigator?.language?.startsWith('ru') ? 'ru' : 'en',
+    tracks: {},
+    blocked: [],
+    banned: [],
+    recent: [],
+    mix: [],
+  }
+}
+function restore(store) {
+  const current = JSON.parse(store.get(key) || 'null')
+  if (current) return { ...defaults(), ...current }
+  const old = JSON.parse(store.get(oldKey) || 'null')
+  if (!old?.tracks) return defaults()
+  const s = old.settings || {}
+  const tracks = Object.fromEntries(
+    Object.entries(old.tracks)
+      .filter(([uri]) => trackUri.test(uri))
+      .map(([uri, r]) => [uri, { ...r, uri }]),
+  )
+  return {
+    ...defaults(),
+    tracks,
+    learn: s.learn !== false,
+    mood: s.mood || 'any',
+    genres: s.genres || [],
+    mode: { discover: 'discovery', favorites: 'familiar' }[s.taste] || 'balance',
+    recent: Object.values(tracks)
+      .filter((r) => r.ms > 0)
+      .sort((a, b) => a.at - b.at)
+      .slice(-100)
+      .map(stamp),
+  }
+}
+function persist(store, p) {
+  const rows = Object.values(p.tracks)
+  if (rows.length > 2000)
+    p.tracks = Object.fromEntries(
+      rows
+        .sort(
+          (a, b) =>
+            Number(!!(b.liked || b.more || b.down)) - Number(!!(a.liked || a.more || a.down)) || b.at - a.at,
+        )
+        .slice(0, 2000)
+        .map((r) => [r.uri, r]),
+    )
+  store.set(key, JSON.stringify(p))
+  store.remove(oldKey)
+}
 
-  const key = "quickwave:profile:v1";
-  const trackUri = /^spotify:track:[A-Za-z0-9]{22}$/;
-  const day = 86_400_000;
-  // The desktop search bundle is lazy-loaded. This is the native searchPlaylists operation
-  // observed in the local Spotify bundle, used only until the client registers its definition.
-  const playlistSearchHash = "d520014e748f9ea44f7707d8df1819867ac1205e8b7f3e28f22fe5fc858921b1";
-  const moods = { any: "", calm: "chill calm", energy: "energy workout", focus: "focus concentration", sad: "sad melancholic", happy: "feel good upbeat" };
-  const defaults = { mood: "any", genres: [], taste: "mix", learn: true };
-  const newProfile = () => ({ tracks: {}, settings: { ...defaults } });
-  const listeners = new Set();
-  const cache = new Map();
-  let profile = newProfile();
-  let session;
-  let pending;
-  let currentPick;
-  let songSeed;
-  let songPool=[];
-  let songRequest=0;
-  let active = false;
-  let busy = false;
-  let loading = false;
-  let generation = 0;
-  let nextRetry = 0;
-  let refreshAt = 0;
-  let pool = [];
-  let note = "";
-  let storageError = false;
-  let savedCheckAt = 0;
-  let savedCursor = 0;
-  let S;
+// history
+function row(p, t) {
+  const r = (p.tracks[t.uri] ??= { plays: 0, skips: 0, ms: 0 })
+  Object.assign(r, stamp(t), { cover: t.cover, at: Date.now() })
+  if (typeof t.explicit === 'boolean') r.explicit = t.explicit
+  if (t.language) r.language = t.language
+  return r
+}
+function finish(p, s, allowSkip) {
+  if (!s?.ms || !s.duration) return
+  const r = row(p, s.track)
+  r.ms = (r.ms || 0) + s.ms
+  if (s.ms >= s.duration * 0.75) r.plays = (r.plays || 0) + 1
+  else if (allowSkip && !s.ignore && !s.partial && s.ms < Math.min(20000, s.duration * 0.25))
+    r.skips = (r.skips || 0) + 1
+}
+function weight(r = {}, learn = true) {
+  return (
+    (r.liked ? 6 : 0) +
+    (r.more ? 5 : 0) +
+    (r.saved ? 4 : 0) +
+    (r.down ? -12 : 0) +
+    (learn
+      ? Math.min(4, (r.plays || 0) * 1.2 + (r.replays || 0) * 1.5) - Math.min(6, (r.skips || 0) * 0.8)
+      : 0)
+  )
+}
 
-  function load() {
+// repeat
+const trackUri = /^spotify:track:[A-Za-z0-9]{22}$/
+const stamp = ({ uri, isrc, name, artist, artistId }) => ({ uri, isrc, name, artist, artistId })
+const norm = (s) =>
+  (s || '')
+    .normalize('NFKD')
+    .toLowerCase()
+    .replace(/\p{M}/gu, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim()
+function identities(t) {
+  const title = norm(
+    t.name?.replace(
+      /(?:\s*[\[(]|\s+[-–—]\s+)[^\])]*(?:remaster|version|edition|clean|explicit|radio edit|feat\.?|mono|stereo|remix|reissue)[^\])]*[\])]?/gi,
+      '',
+    ),
+  )
+  return [
+    t.uri,
+    t.isrc && 'isrc:' + norm(t.isrc),
+    title && t.artist && norm(t.artist) + '/' + title,
+    title && t.artistId && t.artistId + '/' + title,
+  ].filter(Boolean)
+}
+function remember(p, t) {
+  p.recent = [...p.recent, stamp(t)].slice(-100)
+}
+function exclusions(p, queue) {
+  const ids = new Set([...p.recent, ...queue].filter(Boolean).flatMap(identities))
+  return (t) => identities(t).some((k) => ids.has(k))
+}
+
+// engine
+function target(p) {
+  return p.mode === 'discovery' ? 0.12 : p.mode === 'familiar' ? 0.88 : 1 - p.novelty / 100
+}
+function rank(p, pool, queue = [], reject = () => {}) {
+  const duplicate = exclusions(p, queue),
+    blocked = new Set(p.blocked)
+  const affinity = new Map(),
+    favorites = new Set(p.artists.map((a) => a.id))
+  for (const r of Object.values(p.tracks)) {
+    affinity.set(r.artistId, (affinity.get(r.artistId) || 0) + weight(r, p.learn))
+  }
+  const window = p.mix.slice(-31)
+  const ratio = target(p),
+    debt = ratio * (window.length + 1) - window.filter(Boolean).length
+  const wantKnown = debt >= 0.5
+  const last = queue.at(-1) || p.recent.at(-1)
+  const ranked = []
+  for (const t of pool) {
+    const r = p.tracks[t.uri] || {},
+      ids = t.ids || [t.artistId]
+    const languages = p.languages.length ? p.languages : p.preferred
+    const genres = p.genres.length ? p.genres : p.favorites
+    const match = genres.some((g) => t.genres?.includes(g))
+    const familiar = favorites.has(t.artistId)
+    const known = !!((p.learn && r.plays) || r.saved || r.liked || t.saved || t.history || familiar)
+    const reason =
+      !trackUri.test(t.uri) || !t.name || !t.artist
+        ? 'metadata'
+        : !p.explicit && t.explicit !== false
+          ? 'explicit / unknown'
+          : identities(t).some((k) => blocked.has(k)) || ids.some((i) => p.banned.includes(i)) || r.down
+            ? 'blocked'
+            : duplicate(t)
+              ? 'repeat'
+              : last && (last.artistId === t.artistId || norm(last.artist) === norm(t.artist))
+                ? 'artist cooldown'
+                : p.genres.length && !match
+                  ? 'genre'
+                  : languages.length && t.language && !languages.includes(t.language)
+                    ? 'language'
+                    : null
+    if (reason) {
+      reject(t, reason)
+      continue
+    }
+    const signals = {
+      genre: match ? 7 : 0,
+      mood: p.mood !== 'any' && t.mood === p.mood ? 6 : 0,
+      language: languages.includes(t.language) ? 5 : languages.includes(t.languageContext) ? 2 : 0,
+      artist: familiar ? 4 : 0,
+      affinity: Math.max(-6, Math.min(6, (affinity.get(t.artistId) || 0) * 0.45)),
+      track: weight(r, p.learn) + (t.saved ? 4 : 0),
+      similar: t.link || 0,
+      diversity: -p.recent.slice(-12).filter((s) => s.artistId === t.artistId).length * 2,
+    }
+    const score = Object.values(signals).reduce((a, b) => a + b, 0)
+    ranked.push({ ...t, score, known, signals })
+  }
+  return ranked.sort(
+    (a, b) => Number(b.known === wantKnown) - Number(a.known === wantKnown) || b.score - a.score,
+  )
+}
+
+// spotify
+let S
+function abortable(promise, signal) {
+  if (!signal) return promise
+  signal.throwIfAborted()
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason)
+    signal.addEventListener('abort', abort, { once: true })
+    Promise.resolve(promise)
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener('abort', abort))
+  })
+}
+const sleep = (ms, signal) => abortable(new Promise((resolve) => setTimeout(resolve, ms)), signal)
+const cache = new Map()
+let next = 0,
+  cooldown = 0,
+  failures = 0
+async function request(key, fn, signal, ttl = 600000) {
+  signal?.throwIfAborted()
+  const hit = cache.get(key)
+  if (hit?.expires > Date.now()) return hit.data
+  for (let i = 0; i < 3; i++) {
+    const slot = Math.max(next, Date.now())
+    next = slot + 160
+    await sleep(slot - Date.now(), signal)
+    signal?.throwIfAborted()
+    if (Date.now() < cooldown) throw Error('429')
+    let timer
     try {
-      const stored = JSON.parse(S.LocalStorage.get(key) || "null");
-      if (stored?.tracks && stored.settings) {
-        profile = { tracks: stored.tracks, settings: { ...defaults, ...stored.settings } };
+      const data = await Promise.race([
+        abortable(fn(), signal),
+        new Promise((_, no) => (timer = setTimeout(() => no(Error('timeout')), 9000))),
+      ])
+      signal?.throwIfAborted()
+      if (!data || data.error || data.errors?.length)
+        throw Error(String(data?.code || data?.error?.status || 'Spotify'))
+      if (cache.size >= 180) cache.delete(cache.keys().next().value)
+      cache.set(key, { data, expires: Date.now() + ttl })
+      return data
+    } catch (e) {
+      if (e.status === 429 || /429/.test(e.message)) {
+        cooldown =
+          Date.now() + Math.max(Number(e.retryAfter || 0) * 1000, 15000 * 2 ** Math.min(5, failures++))
+        throw e
       }
-    } catch {
-      storageError = true;
+      if (i === 2 || !/timeout|network|fetch|50\d/i.test(e.message)) throw e
+      await sleep(500 * 2 ** i, signal)
+    } finally {
+      clearTimeout(timer)
     }
   }
+}
+function web(path, signal, ttl) {
+  const url = 'https://api.spotify.com/v1/' + path
+  return request(url, () => S.CosmosAsync.get(url), signal, ttl)
+}
+const hashes = {
+  searchArtists: '7bf95d754fdbe32c8b161fbbe54d1ae50974900df4dce4c8f1afcbcad153224d',
+  searchTracks: 'b02683192a98dde7966b5e6655a79eeb62713eab703eda9902c932818dd52751',
+  searchPlaylists: 'd520014e748f9ea44f7707d8df1819867ac1205e8b7f3e28f22fe5fc858921b1',
+}
+async function search(type, q, signal, offset = 0) {
+  try {
+    const d = await web(
+      'search?type=' + type + '&limit=10&offset=' + offset + '&q=' + encodeURIComponent(q),
+      signal,
+    )
+    const items = d[type + 's']?.items?.filter(Boolean)
+    if (items?.length || q.includes('genre:')) return items || []
+  } catch (e) {
+    if (q.includes('genre:')) throw e
+  }
+  const name = 'search' + type[0].toUpperCase() + type.slice(1) + 's'
+  const result = await request(
+    name + ':' + offset + ':' + q,
+    () => {
+      const api = S.GraphQL
+      let def = api.Definitions?.[name]
+      if (!def) {
+        const sample = Object.values(api.Definitions || {}).find(
+          (d) => d?.constructor && d.constructor !== Object,
+        )
+        def = sample
+          ? new sample.constructor(name, 'query', hashes[name], null)
+          : { name, operationName: name, operation: 'query', sha256Hash: hashes[name], value: null }
+      }
+      return api.Request(def, {
+        searchTerm: q,
+        limit: 10,
+        offset,
+        numberOfTopResults: 3,
+        includeAudiobooks: false,
+        includePreReleases: false,
+        includeAlbumPreReleases: false,
+        includeAuthors: false,
+        includeEpisodeContentRatingsV2: false,
+      })
+    },
+    signal,
+  )
+  const data = (result.data || result).searchV2
+  return (data[type + 'sV2'] || data[type + 's']).items
+    .map((t) => t?.itemV2?.data || t?.data || t)
+    .filter(Boolean)
+}
+function artistOf(a) {
+  const id = a?.uri || a?.link
+  const name = a?.name || a?.profile?.name
+  if (!/^spotify:artist:\w{22}$/.test(id) || !name) return null
+  return {
+    id,
+    name,
+    photo: a.images?.[0]?.url || a.visuals?.avatarImage?.sources?.[0]?.url,
+    genres: a.genres || [],
+  }
+}
+async function radio(uri, signal) {
+  const mix = await request(
+    'radio:' + uri,
+    () =>
+      S.CosmosAsync.get(
+        'https://spclient.wg.spotify.com/inspiredby-mix/v2/seed_to_playlist/' + uri + '?response-format=json',
+      ),
+    signal,
+  )
+  return contents(mix.mediaItems?.[0]?.uri, signal)
+}
+async function contents(uri, signal) {
+  if (!/^spotify:playlist:\w{22}$/.test(uri)) throw Error('playlist')
+  const d = await request(uri, () => S.Platform.PlaylistAPI.getContents(uri, { limit: 80 }), signal)
+  return d.items.map(itemTrack).filter(Boolean)
+}
+async function artists(q, seed, signal) {
+  if (q) return (await search('artist', q, signal)).map(artistOf).filter(Boolean)
+  if (seed) {
+    const hits = await radio(seed.id, signal).catch(async () => {
+      const lists = await search('playlist', seed.name + ' mix', signal).catch(() => [])
+      for (const list of lists.slice(0, 2)) {
+        const tracks = await contents(list.uri, signal).catch(() => [])
+        if (tracks.some((t) => t.artistId === seed.id)) return tracks
+      }
+      return []
+    })
+    const peers = [
+      ...new Map(hits.filter((t) => t.artistId !== seed.id).map((t) => [t.artistId, t])).values(),
+    ].slice(0, 6)
+    const related = await Promise.all(
+      peers.map(
+        async (t) =>
+          artistOf(await web('artists/' + t.artistId.split(':')[2], signal).catch(() => null)) ||
+          artistOf({ uri: t.artistId, name: t.artist }),
+      ),
+    )
+    if (related.some(Boolean)) return related.filter(Boolean)
+    if (seed.genres?.length)
+      return (await search('artist', 'genre:"' + seed.genres[0] + '"', signal)).map(artistOf).filter(Boolean)
+  }
+  const popular = await Promise.all(
+    [
+      'Billie Eilish',
+      'The Weeknd',
+      'Taylor Swift',
+      'Bruno Mars',
+      'Adele',
+      'Drake',
+      'Coldplay',
+      'SZA',
+      'Lady Gaga',
+      'Arctic Monkeys',
+    ].map(async (name) => artistOf((await search('artist', name, signal).catch(() => []))[0])),
+  )
+  return popular.filter(Boolean)
+}
+function itemTrack(item) {
+  item = item?.contextTrack || item?.item || item
+  const data = item?.itemV2?.data || item?.track?.data || item?.track || item?.data || item
+  const uri = data?.uri || item?.uri || data?.link
+  if (
+    !trackUri.test(uri) ||
+    data.is_playable === false ||
+    data.isPlayable === false ||
+    data.playability?.playable === false
+  )
+    return null
+  const metadata = data.metadata || {}
+  const artists = Array.isArray(data.artists) ? data.artists : data.artists?.items
+  const first = artists?.[0]
+  const artist = first?.name || first?.profile?.name || data.artist?.name || metadata.artist_name || ''
+  const artistId =
+    first?.uri || first?.link || data.artist?.uri || metadata.artist_uri || artist.toLowerCase()
+  const image =
+    metadata.image_url ||
+    data.albumOfTrack?.coverArt?.sources?.[0]?.url ||
+    data.album?.images?.[0]?.url ||
+    data.album?.image?.url ||
+    data.images?.[0]?.url ||
+    data.image?.url
+  const cover = /^spotify:image:[a-f0-9]+$/i.test(image)
+    ? 'https://i.scdn.co/image/' + image.split(':')[2]
+    : /^https:\/\/(?:i\.scdn\.co|image-cdn-[a-z0-9]+\.spotifycdn\.com)\//i.test(image)
+      ? image
+      : ''
+  const labels = [
+    data.explicit,
+    data.isExplicit,
+    metadata.explicit,
+    data.contentRating?.label,
+    data.contentRating?.type,
+  ]
+  const explicit = labels.some((x) => [true, 'true', 'EXPLICIT'].includes(x))
+    ? true
+    : labels.some((x) => [false, 'false', 'NONE', 'CLEAN', 'NOT_EXPLICIT'].includes(x))
+      ? false
+      : null
+  return {
+    uri,
+    explicit,
+    ids: [artistId, ...(artists || []).map((a) => a.uri || a.link).filter(Boolean)],
+    language: data.language?.code || (typeof data.language === 'string' ? data.language : null),
+    isrc: data.external_ids?.isrc || data.isrc || metadata.isrc,
+    name: data.name || metadata.title || '',
+    artist,
+    artistId,
+    cover,
+  }
+}
 
+function privateSession() {
+  const state = S.Player.data
+  return (
+    state?.isPrivateSession === true ||
+    state?.options?.isPrivateSession === true ||
+    state?.options?.privateSession === true ||
+    state?.options?.private_session === true ||
+    S.Platform?.Session?.isPrivateSession === true
+  )
+}
+
+// sources
+const moods = {
+  any: '',
+  upbeat: 'upbeat',
+  happy: 'happy',
+  calm: 'chill',
+  sad: 'sad',
+  energy: 'workout',
+  romance: 'romantic',
+  focus: 'focus',
+}
+const hasGenre = (tags, g) => tags?.some((tag) => (' ' + norm(tag) + ' ').includes(' ' + norm(g) + ' '))
+async function collect(p, round, signal, seed) {
+  const pool = new Map()
+  const genres = p.genres.length ? p.genres : p.favorites
+  const genre = genres[round % genres.length]
+  const mood = moods[p.mood]
+  const languages = p.languages.length ? p.languages : p.preferred
+  const language = languages[round % languages.length]
+  const hint = {
+    ru: 'Russian',
+    en: 'English',
+    es: 'Spanish',
+    fr: 'French',
+    de: 'German',
+    ko: 'Korean',
+    ja: 'Japanese',
+  }[language]
+  const learned = Object.values(p.tracks)
+    .filter((t) => (p.learn || t.liked || t.more || t.saved) && weight(t, p.learn) > 1 && !t.down)
+    .sort((a, b) => weight(b, p.learn) - weight(a, p.learn))
+  const anchors = [
+    ...p.artists,
+    ...learned.slice(0, 8).map((t) => ({ name: t.artist, id: t.artistId })),
+  ].filter((a) => !p.banned.includes(a.id))
+  const anchor = anchors[round % anchors.length]
+  const add = (t, source, tags = {}) => {
+    if (!t || t.uri === seed || !t.artist) return
+    const old = pool.get(t.uri)
+    const merged = { ...old, ...t, ...tags, source: old ? old.source + ' + ' + source : source }
+    if (old) {
+      merged.isrc ||= old.isrc
+      merged.language ||= old.language
+      merged.ids ||= old.ids
+      merged.explicit = old.explicit === true ? true : (t.explicit ?? old.explicit)
+      merged.genres = [...new Set([...(old.genres || []), ...(tags.genres || [])])]
+      merged.link = Math.max(tags.link || 0, old.link || 0)
+    }
+    pool.set(t.uri, merged)
+  }
+  const jobs = []
+  const related = seed || (round % 2 && learned.length ? learned[round % learned.length].uri : anchor?.id)
+  if (related)
+    jobs.push(
+      radio(related, signal)
+        .catch(async (error) => {
+          if (!seed) throw error
+          const base = itemTrack(await web('tracks/' + seed.split(':')[2], signal))
+          const lists = await search('playlist', base.artist + ' ' + base.name, signal, round * 10)
+          const groups = await Promise.all(
+            lists.slice(0, 3).map((l) => contents(l.uri, signal).catch(() => [])),
+          )
+          return groups.filter((group) => group.some((t) => t.uri === seed)).flat()
+        })
+        .then((rows) =>
+          rows.forEach((t) => add(t, 'Spotify Radio / co-occurrence', { link: seed ? 15 : 5 })),
+        ),
+    )
+  if (!seed) {
+    if (anchor)
+      jobs.push(
+        search(
+          'track',
+          'artist:"' + anchor.name + '"',
+          signal,
+          (Math.floor(round / anchors.length) * 10) % 50,
+        ).then((rows) =>
+          rows
+            .map(itemTrack)
+            .filter((t) => t?.artistId === anchor.id)
+            .forEach((t) => add(t, 'Artist', { link: 4 })),
+        ),
+      )
+    if (genre)
+      jobs.push(
+        web(
+          'search?type=track&limit=10&offset=' +
+            ((round * 10) % 500) +
+            '&q=' +
+            encodeURIComponent('genre:"' + genre + '"'),
+          signal,
+        ).then((d) =>
+          d.tracks.items.map(itemTrack).forEach((t) => add(t, 'Spotify genre', { genres: [genre] })),
+        ),
+      )
+    if (mood || anchor || hint) {
+      const context = [hint, genre, mood].filter(Boolean)
+      const query = mood || hint ? context.join(' ') : anchor.name + ' mix'
+      jobs.push(
+        search('playlist', query, signal, (round % 5) * 10).then(async (lists) => {
+          const list = lists.find((l) =>
+            (mood || hint ? [hint, mood].filter(Boolean) : [anchor.name]).every((term) =>
+              norm(l.name).includes(norm(term)),
+            ),
+          )
+          if (!list) return
+          const rows = await contents(list.uri, signal)
+          const linked = rows.filter((t) => anchors.some((a) => a.id === t.artistId)).length
+          if (!mood && !hint && !linked) return
+          for (const t of rows)
+            add(t, list.name, {
+              mood: mood ? p.mood : undefined,
+              languageContext: hint ? language : undefined,
+              link: Math.min(4, linked),
+            })
+        }),
+      )
+    }
+    jobs.push(
+      request(
+        'library',
+        () => S.Platform.LibraryAPI.getTracks({ limit: 100, offset: 0 }),
+        signal,
+        60000,
+      ).then((d) => (d.items || d.tracks).map(itemTrack).forEach((t) => add(t, 'Library', { saved: true }))),
+    )
+    if (p.learn && !privateSession())
+      jobs.push(
+        web('me/player/recently-played?limit=50', signal, 120000).then((d) =>
+          d.items.map(itemTrack).forEach((t) => add(t, 'Spotify history', { history: true })),
+        ),
+      )
+    for (const t of learned.slice(0, 60)) add(t, 'QuickWave history', { history: true })
+  }
+  const results = await Promise.allSettled(jobs)
+  signal.throwIfAborted()
+  if (!pool.size && results.every((r) => r.status === 'rejected')) throw Error('network')
+  const rows = [...pool.values()].sort((a, b) => (b.link || 0) - (a.link || 0))
+  const tags = new Map(p.artists.filter((a) => a.genres?.length).map((a) => [a.id, a.genres]))
+  if (genres.length) {
+    const missing = [...new Set(rows.map((t) => t.artistId))].filter(
+      (id) => id.startsWith('spotify:artist:') && !tags.has(id),
+    )
+    await Promise.all(
+      missing.slice((round % 4) * 6, (round % 4) * 6 + 8).map(async (id) => {
+        const artist = await web('artists/' + id.split(':')[2], signal).catch(() => null)
+        if (artist) tags.set(id, artist.genres)
+      }),
+    )
+    for (const t of rows) {
+      const labels = tags.get(t.artistId)
+      if (labels?.length) t.genres = genres.filter((g) => hasGenre(labels, g))
+    }
+  }
+  // A playlist title alone is weak evidence. Only use its context for tracks with a taste link.
+  for (const t of rows) {
+    if (
+      (t.mood || t.languageContext) &&
+      !t.link &&
+      !t.saved &&
+      !t.history &&
+      !t.genres?.length &&
+      !anchors.some((a) => a.id === t.artistId)
+    )
+      pool.delete(t.uri)
+  }
+  const eligible = rows.filter(
+    (t) => pool.has(t.uri) && (!p.genres.length || t.genres?.some((g) => p.genres.includes(g))),
+  )
+  const unknown = eligible.filter((t) => t.explicit == null).slice(0, 5)
+  if (!p.explicit)
+    await Promise.all(
+      unknown.map(async (t) => {
+        const d = await web('tracks/' + t.uri.split(':')[2], signal).catch(() => null)
+        if (d?.uri === t.uri) {
+          t.explicit = d.explicit
+          t.isrc = d.external_ids?.isrc
+        }
+      }),
+    )
+  const dirty = !p.explicit && eligible.find((t) => t.explicit === true)
+  if (dirty) {
+    const versions = await search('track', dirty.name + ' ' + dirty.artist + ' clean', signal).catch(() => [])
+    for (const v of versions.map(itemTrack))
+      if (
+        v?.explicit === false &&
+        v.artistId === dirty.artistId &&
+        identities(v).some((k) => identities(dirty).includes(k))
+      )
+        add(v, 'Clean', { genres: dirty.genres, link: dirty.link })
+  }
+  signal.throwIfAborted()
+  return [...pool.values()]
+}
+
+// queue
+function queueUri(entry) {
+  return entry?.contextTrack?.uri || entry?.uri
+}
+function queueId(entry) {
+  return entry?.uid || entry?.contextTrack?.uid
+}
+async function inspectQueue() {
+  let timer
+  try {
+    const api = S.Platform.PlayerAPI
+    const q = await Promise.race([
+      Promise.resolve().then(() => api.getQueue?.()),
+      new Promise((_, no) => (timer = setTimeout(() => no(Error('queue')), 4500))),
+    ]).catch(() => null)
+    const lists = [q?.queued, q?.nextTracks, S.Queue?.nextTracks].filter(Array.isArray)
+    if (!lists.length) throw Error('queue')
+    return { all: lists.flat(), manual: q?.queued || S.Queue?.nextTracks || [] }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+async function readQueue() {
+  const { all } = await inspectQueue()
+  return all.map((x) => itemTrack(x) || { uri: queueUri(x) }).filter((t) => t.uri)
+}
+// Only remove an entry whose Spotify queue UID we observed after insertion.
+async function enqueue(t) {
+  await S.addToQueue([{ uri: t.uri }])
+  for (const ms of [0, 200, 600]) {
+    if (ms) await sleep(ms)
+    if (S.Player.data?.item?.uri === t.uri) return
+    const q = await inspectQueue().catch(() => null)
+    const entries = q?.manual.filter((x) => queueUri(x) === t.uri)
+    if (entries?.length === 1 && queueId(entries[0])) {
+      t.queueUid = queueId(entries[0])
+      return
+    }
+  }
+}
+async function withdraw(t) {
+  if (!t || t.direct || S.Player.data?.item?.uri === t.uri) return
+  const { manual } = await inspectQueue()
+  const entry = manual.find((x) => queueUri(x) === t.uri && queueId(x) === t.queueUid)
+  if (!entry) return
+  if (!t.queueUid || !S.removeFromQueue) throw Error('queue')
+  await S.removeFromQueue([{ uri: t.uri, uid: t.queueUid }])
+}
+
+// updates
+async function checkUpdate() {
+  const r = await fetch('https://api.github.com/repos/stasspasjuk-rgb/QuickWave/releases/latest', {
+    signal: AbortSignal.timeout(12000),
+  })
+  if (!r.ok) throw Error('GitHub')
+  const d = await r.json()
+  if (!/^v\d+\.\d+\.\d+$/.test(d.tag_name) || d.prerelease || d.draft) return null
+  const installed = [3, 0, 0],
+    v = d.tag_name.slice(1).split('.').map(Number)
+  const i = v.findIndex((n, i) => n !== installed[i])
+  return i >= 0 && v[i] > installed[i] ? { tag: d.tag_name, notes: d.body?.slice(0, 1600) } : null
+}
+
+// controller
+function init() {
+  S = globalThis.Spicetify
+  if (!S?.Player?.addEventListener || !S.LocalStorage || !S.addToQueue || !S.Platform?.PlayerAPI)
+    return setTimeout(init, 600)
+  if (globalThis.QuickWave) return
+  const player = S.Player,
+    store = S.LocalStorage,
+    listeners = new Set()
+  let p,
+    storageError = false
+  try {
+    p = restore(store)
+  } catch {
+    p = defaults()
+    storageError = true
+  }
+  let active = false,
+    busy = false,
+    start = false,
+    session,
+    pending,
+    current,
+    seed,
+    round = 0,
+    retry = 0,
+    error = '',
+    update
+  const privateHistory = { recent: [] }
+  let controller = new AbortController(),
+    pool = [],
+    expires = 0,
+    diagnostics = [],
+    stale = [],
+    repeat
+  const snapshot = () => ({
+    p,
+    active,
+    start,
+    busy,
+    current,
+    pending,
+    error,
+    storageError,
+    update,
+    diagnostics,
+    seed,
+  })
+  const emit = () => listeners.forEach((f) => f(snapshot()))
   function save() {
     try {
-      const entries = Object.entries(profile.tracks);
-      if (entries.length > 2000) {
-        entries.sort((a, b) => Number(b[1].liked) - Number(a[1].liked) || b[1].at - a[1].at);
-        profile.tracks = Object.fromEntries(entries.slice(0, 2000));
-      }
-      S.LocalStorage.set(key, JSON.stringify(profile));
-      storageError = false;
+      persist(store, p)
+      storageError = false
     } catch {
-      storageError = true;
+      storageError = true
     }
+    emit()
   }
-
-  function emit() {
-    for (const listener of listeners) listener();
+  function invalidate() {
+    controller.abort()
+    controller = new AbortController()
+    pool = []
+    round = retry = expires = 0
+    error = ''
+    diagnostics = []
+    if (pending && !pending.direct) stale.push(pending)
+    pending = null
+    if (session) session.ignore = true
   }
-
-  function itemTrack(item) {
-    item = item?.item || item;
-    const data = item?.itemV2?.data || item?.track?.data || item?.track || item?.data || item;
-    const uri = data?.uri || item?.uri || data?.link;
-    if (!trackUri.test(uri) || data.isPlayable === false || data.playability?.playable === false) return null;
-    const metadata = data.metadata || {};
-    const artists = Array.isArray(data.artists) ? data.artists : data.artists?.items;
-    const first = artists?.[0];
-    const artist = first?.name || first?.profile?.name || data.artist?.name || metadata.artist_name || "";
-    const artistId = first?.uri || data.artist?.uri || metadata.artist_uri || artist.toLowerCase();
-    const image = metadata.image_url || data.albumOfTrack?.coverArt?.sources?.[0]?.url ||
-      data.album?.images?.[0]?.url || data.album?.image?.url || data.images?.[0]?.url || data.image?.url;
-    const cover = /^spotify:image:[a-f0-9]+$/i.test(image) ? "https://i.scdn.co/image/" + image.split(":")[2] :
-      /^https:\/\/(?:i\.scdn\.co|image-cdn-[a-z0-9]+\.spotifycdn\.com)\//i.test(image) ? image : "";
-    return { uri, name: data.name || metadata.title || "", artist, artistId, cover };
-  }
-
-  function row(track) {
-    const r = profile.tracks[track.uri] ||= { plays: 0, skips: 0, completed: 0, ms: 0, liked: false, at: Date.now() };
-    if (track.name) r.name = track.name;
-    if (track.artist) r.artist = track.artist;
-    if (track.artistId) r.artistId = track.artistId;
-    return r;
-  }
-
-  function privateSession() {
-    const state = S.Player.data;
-    return state?.isPrivateSession === true || state?.options?.isPrivateSession === true ||
-      state?.options?.privateSession === true || state?.options?.private_session === true ||
-      S.Platform?.Session?.isPrivateSession === true;
-  }
-
-  function setLiked(track, liked) {
-    const existing = profile.tracks[track.uri];
-    if ((!existing && !liked) || existing?.liked === liked) return false;
-    const r = row(track);
-    r.liked = liked;
-    r.at = Date.now();
-    return true;
-  }
-
-  async function checkSaved() {
-    if (Date.now() < savedCheckAt || !profile.settings.learn || privateSession()) return;
-    savedCheckAt = Date.now() + 45_000;
-    const library = S.Platform?.LibraryAPI;
-    if (!library?.contains) return;
-    const snapshot = profile;
-    const known = Object.entries(profile.tracks).sort((a, b) => b[1].at - a[1].at);
-    const recent = known.slice(0, 8);
-    const older = known.slice(8);
-    if (savedCursor >= older.length) savedCursor = 0;
-    const batch = [...recent, ...older.slice(savedCursor, savedCursor + 22)];
-    savedCursor += 22;
-    if (!batch.length) return;
-    try {
-      const flags = await library.contains(...batch.map(([uri]) => uri));
-      if (snapshot !== profile || !profile.settings.learn || privateSession() || !Array.isArray(flags)) return;
-      let changed = false;
-      batch.forEach(([uri, previous], i) => {
-        if (typeof flags[i] === "boolean" && profile.tracks[uri] === previous) {
-          changed = setLiked({ ...previous, uri }, flags[i]) || changed;
-        }
-      });
-      if (changed) { save(); emit(); }
-    } catch {
-      // A failed library read leaves the previous saved state intact.
-    }
-  }
-
-  function finish(allowSkip) {
-    if (!session?.ms && !session?.liked) return;
-    const r = row(session.track);
-    if (session.genre) r.genre = session.genre;
-    if (typeof session.liked === "boolean") r.liked = session.liked;
-    const duration = session.duration;
-    const completed = duration > 0 && session.ms >= duration * 0.75;
-    if (completed) {
-      r.plays++;
-      r.completed++;
-    }
-    if (allowSkip && !session.partial && session.ms > 0 && session.ms < Math.min(20_000, duration ? duration * 0.25 : 20_000)) r.skips++;
-    r.ms += Math.round(session.ms);
-    r.at = Date.now();
-    save();
-    emit();
-  }
-
   function sample() {
-    const now = Date.now();
-    const player = S.Player;
-    const item = player.data?.item;
-    const track = itemTrack(item);
-    if (pending && pending.uri === track?.uri && currentPick !== pending) {
-      currentPick = pending;
-      pending = null;
-      emit();
-    } else if (currentPick && track?.uri !== currentPick.uri) {
-      currentPick = null;
-      emit();
+    const t = itemTrack(player.data?.item),
+      now = Date.now()
+    const pos = player.getProgress() || 0,
+      duration = player.getDuration() || 0,
+      playing = player.isPlaying()
+    const learn = p.ready && p.learn && !privateSession()
+    if (!learn) session = null
+    if (!privateSession()) privateHistory.recent = []
+    if (!t) return
+    if (current?.uri !== t.uri) {
+      const pick = pending?.uri === t.uri ? pending : null
+      current = pick || t
+      if (pick) {
+        pending = null
+        p.mix = [...p.mix, pick.known].slice(-31)
+      }
+      if (privateSession() && active) remember(privateHistory, current)
+      if (!privateSession() && (active || learn || pick)) {
+        if (learn && !pick && p.recent.some((x) => x.uri === t.uri) && p.recent.at(-1)?.uri !== t.uri) {
+          const r = row(p, t)
+          r.replays = (r.replays || 0) + 1
+        }
+        remember(p, current)
+        save()
+      } else emit()
+      if (error !== 'empty') retry = 0
     }
-    if (!profile.settings.learn || privateSession()) { session = null; return; }
-    const pos = Number(player.getProgress?.()) || 0;
-    const duration = Number(player.getDuration?.()) || 0;
-    const playing = player.isPlaying?.() === true;
-    const repeated = session && track?.uri === session.track.uri &&
-      session.duration > 0 && session.pos > 3000 && session.duration - session.pos < 6500 && pos < 3000;
-    if (!session || session.track.uri !== track?.uri || (item?.uid && session.uid && item.uid !== session.uid) || repeated) {
+    if (!learn) return
+    const replay =
+      session?.track.uri === t.uri &&
+      session.duration > 0 &&
+      session.ms >= session.duration * 0.75 &&
+      session.pos > session.duration - 3500 &&
+      pos < 2500
+    if (session?.track.uri !== t.uri || replay) {
       if (session) {
-        const tail = now - session.now;
-        const remaining = session.duration - session.pos;
-        if (session.playing && remaining > 0 && remaining <= tail && tail <= 3000) {
-          session.ms += remaining;
-        }
-        finish(true);
+        const elapsed = now - session.now
+        if (session.playing && elapsed < 3000 && elapsed > 0)
+          session.ms += Math.min(elapsed, Math.max(0, session.duration - session.pos))
+        finish(p, session, true)
+        save()
       }
-      session = track ? { track, uid: item.uid, pos, now, duration, playing, ms: 0, partial: pos > 5000, genre: currentPick?.genre } : null;
+      session = { track: current, now, pos, duration, ms: 0, partial: pos > 5000, playing }
     } else {
-      const elapsed = now - session.now;
-      const advanced = pos - session.pos;
-      if (session.playing && elapsed <= 6000 && advanced > 0 && advanced <= elapsed + 900) {
-        session.ms += Math.min(advanced, elapsed);
-      }
-      Object.assign(session, { pos, now, playing, duration: duration || session.duration });
+      const elapsed = now - session.now,
+        delta = pos - session.pos
+      if (session.playing && elapsed < 5000 && delta > 0 && delta <= elapsed + 850)
+        session.ms += Math.min(elapsed, delta)
+      Object.assign(session, { now, pos, duration, playing })
     }
-    if (session) {
-      let heart;
-      try { heart = player.getHeart?.(); } catch { /* Library polling is the fallback. */ }
-      if (typeof heart === "boolean" && session.liked !== heart) {
-        session.liked = heart;
-        if (setLiked(track, heart)) { save(); emit(); }
-      }
+    const heart = player.getHeart?.()
+    if (typeof heart === 'boolean' && heart !== !!p.tracks[t.uri]?.saved) {
+      row(p, current).saved = heart
+      save()
     }
   }
-
-  function weight(r) {
-    const recency = Math.pow(0.5, Math.max(0, Date.now() - r.at) / (45 * day));
-    return (r.liked ? 6 : 0) + (r.more ? 12 : 0) + recency * (
-      Math.min(r.plays, 12) * 0.9 + Math.min(r.completed, 10) * 0.6 +
-      Math.min(r.ms / 180_000, 10) * 0.3 - Math.min(r.skips, 10) * 1.8
-    );
-  }
-
-  function timed(request) {
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("Spotify не ответил вовремя")), 10_000);
-      Promise.resolve().then(request).then(
-        value => { clearTimeout(timer); resolve(value); },
-        error => { clearTimeout(timer); reject(error); }
-      );
-    });
-  }
-
-  async function cached(id, ttl, request) {
-    const entry = cache.get(id);
-    if (entry?.until > Date.now()) return entry.value;
-    const value = await timed(request);
-    if (cache.size >= 90) cache.delete(cache.keys().next().value);
-    cache.set(id, { value, until: Date.now() + ttl });
-    return value;
-  }
-
-  async function search(variables, name = "searchPlaylists", hash = playlistSearchHash) {
-    const api = S.GraphQL;
-    if (!api?.Request) throw new Error("Поиск Spotify недоступен в этой версии клиента");
-    let definition = api.Definitions?.[name];
-    if (!definition) {
-      const sample = Object.values(api.Definitions || {}).find(entry => entry?.constructor && entry.constructor !== Object);
-      definition = sample
-        ? new sample.constructor(name, "query", hash, null)
-        : { name, operationName: name, operation: "query", sha256Hash: hash, value: null };
-    }
-    const result = await api.Request(definition, variables);
-    if (!result || result.errors?.length) throw new Error("Spotify не вернул данные");
-    return result.data || result;
-  }
-
-  async function searchSongs(query) {
-    const data = await timed(() => search({
-      searchTerm: query, offset: 0, limit: 12, numberOfTopResults: 3,
-      includeAudiobooks: false, includePreReleases: false, includeAlbumPreReleases: false,
-      includeAuthors: false, includeEpisodeContentRatingsV2: false
-    }, "searchTracks", "b02683192a98dde7966b5e6655a79eeb62713eab703eda9902c932818dd52751"));
-    const items = data.searchV2?.tracksV2?.items;
-    if (!Array.isArray(items)) throw new Error("Не удалось прочитать результаты Spotify");
-    return items.map(itemTrack).filter(Boolean);
-  }
-
-  async function playSongWave(uri) {
-    if (!trackUri.test(uri)) throw new Error("Недопустимый трек");
-    const request=++songRequest;
-    const result = await timed(() => S.CosmosAsync.get(
-      "https://spclient.wg.spotify.com/inspiredby-mix/v2/seed_to_playlist/" + uri + "?response-format=json"));
-    const playlist = result?.mediaItems?.[0]?.uri;
-    if (!/^spotify:playlist:[A-Za-z0-9]{22}$/.test(playlist)) throw new Error("Подборка недоступна");
-    const playing=S.Player.data?.item?.uri;
-    const related=(await contents(playlist)).filter(track=>track.uri!==uri);
-    const candidates=related.filter(track=>track.uri!==playing);
-    if(request!==songRequest)return;
-    if(!candidates.length)throw new Error("Похожие треки недоступны");
-    const pick=candidates.find(track=>!profile.tracks[track.uri]?.ms)||candidates[0];
-    if (active) globalThis.QuickWave.toggle();
-    await S.Player.playUri(pick.uri);
-    if(request!==songRequest)return;
-    songSeed=uri;
-    songPool=related;
-    active=true;
-    note="";
-    nextRetry=0;
-    emit();
-    void feed();
-  }
-
-  function playlists(term, offset) {
-    return cached(`search:${term}:${offset}`, 20 * 60_000, async () => {
-      const data = await search({
-        searchTerm: term, offset, limit: 5, numberOfTopResults: 3,
-        includeAudiobooks: false, includePreReleases: false, includeAlbumPreReleases: false,
-        includeAuthors: false, includeEpisodeContentRatingsV2: false
-      });
-      const items = data.searchV2?.playlists?.items;
-      if (!Array.isArray(items)) throw new Error("Формат поиска Spotify изменился");
-      return items.map(item => item?.itemV2?.data?.uri || item?.data?.uri || item?.uri)
-        .filter(uri => /^spotify:playlist:[A-Za-z0-9]{22}$/.test(uri));
-    });
-  }
-
-  function contents(uri) {
-    return cached(uri, 20 * 60_000, async () => {
-      const result = await S.Platform.PlaylistAPI.getContents(uri, { limit: 65 });
-      if (!Array.isArray(result?.items)) throw new Error("Плейлист недоступен");
-      return result.items.map(itemTrack).filter(Boolean);
-    });
-  }
-
-  async function refresh(settings, round, token) {
-    const seeds = Object.entries(profile.tracks).map(([uri, r]) => ({ ...r, uri, weight: weight(r) }))
-      .filter(r => r.weight > 0.75).sort((a, b) => b.weight - a.weight).slice(0, 35);
-    const seedByUri = new Map(seeds.map(r => [r.uri, r]));
-    const artists = [...new Set(seeds.map(r => r.artist).filter(Boolean))].slice(0, 8);
-    const mood = moods[settings.mood];
-    const genre = settings.genres.length ? settings.genres[round % settings.genres.length] : "";
-    const learnedGenre = seeds.find(seed => seed.genre && seed.plays >= 2)?.genre;
-    const queries = new Map();
-    if (genre || mood) queries.set([genre, mood].filter(Boolean).join(" "), { genre, mood });
-    if (genre && mood) {
-      queries.set(genre, { genre });
-      queries.set(mood, { mood });
-    }
-    if (!genre && learnedGenre) queries.set([learnedGenre, mood].filter(Boolean).join(" "), { genre: learnedGenre, mood });
-    const artist = artists[round % artists.length];
-    if (artist) queries.set(`${artist} mix`, { artist });
-    if (!queries.size) queries.set("music hits", {});
-
-    const candidates = new Map();
-    const add = (track, clues) => {
-      const candidate = candidates.get(track.uri) || { ...track, genre: "", mood: "", link: "", liked: false };
-      if (!candidate.cover && track.cover) candidate.cover = track.cover;
-      for (const field of ["genre", "mood", "link", "liked"]) {
-        if (clues[field]) candidate[field] = clues[field];
-      }
-      candidates.set(track.uri, candidate);
-    };
-    for (const r of seeds) add(r, { liked: r.liked });
-    const jobs = [
-      cached("library", 90_000, async () => {
-        const library = S.Platform.LibraryAPI;
-        const result = await library.getTracks({ limit: 100, offset: 0, sort: { field: "ADDED_AT", order: "DESC" } });
-        const items = result?.items || result?.tracks;
-        if (!Array.isArray(items)) throw new Error("Медиатека недоступна");
-        return items.map(itemTrack).filter(Boolean);
-      }).then(items => {
-        if (token !== generation) return;
-        let changed = false;
-        for (const track of items) {
-          add(track, { liked: true });
-          if (settings.learn && !privateSession()) changed = setLiked(track, true) || changed;
-        }
-        if (changed) save();
-      }),
-      ...[...queries].map(async ([term, tags]) => {
-        const offset = (Math.floor(round / Math.max(1, settings.genres.length)) % 4) * 5;
-        let uris = await playlists(term, offset);
-        if (!uris.length && offset) uris = await playlists(term, 0);
-        if (token !== generation) return;
-        const results = await Promise.allSettled(uris.slice(0, 2).map(contents));
-        if (results.length && results.every(result => result.status === "rejected")) throw results[0].reason;
-        for (const result of results) {
-          if (result.status !== "fulfilled") continue;
-          const anchor = result.value.map(track => seedByUri.get(track.uri)).filter(Boolean)
-            .sort((a, b) => b.weight - a.weight)[0];
-          const artistMatch = tags.artist && result.value.some(track => track.artist.toLowerCase() === tags.artist.toLowerCase());
-          for (const track of result.value) add(track, { ...tags, link: anchor?.name || (artistMatch ? tags.artist : "") });
-        }
-      })
-    ];
-    const results = await Promise.allSettled(jobs);
-    if (token !== generation) return;
-    pool = [...candidates.values()];
-    refreshAt = Date.now() + (pool.length ? 90_000 : 25_000);
-    const searchFailed = results.slice(1).every(result => result.status === "rejected");
-    note = searchFailed ? "Поиск Spotify недоступен. Подбор из медиатеки и профиля." :
-      (genre || mood) && !pool.some(track => track.genre || track.mood)
-        ? "По этим настройкам подборки пусты. Используется профиль и медиатека." : "";
-  }
-
-  function choose(excluded) {
-    const now = Date.now();
-    const { taste, mood, genres } = profile.settings;
-    const affinity = new Map();
-    const tracks = Object.values(profile.tracks);
-    const preferredArtists = new Set(tracks.filter(track=>track.more && track.artistId).map(track=>track.artistId));
-    const recentArtists = new Set(tracks.filter(r => r.ms && now - r.at < 12 * 60_000).map(r => r.artistId).filter(Boolean));
-    const learnedGenres = new Set(tracks.filter(r => r.genre && r.plays >= 2 && weight(r) > 1).map(r => r.genre));
-    const currentArtist = itemTrack(S.Player.data?.item)?.artistId;
-    for (const r of tracks) {
-      if (r.artistId) affinity.set(r.artistId, (affinity.get(r.artistId) || 0) + weight(r));
-    }
-    const ranked = [];
-    for (const candidate of (songSeed?songPool:pool)) {
-      if (excluded.has(candidate.uri)||candidate.uri===songSeed) continue;
-      const r = profile.tracks[candidate.uri];
-      const known = Boolean(candidate.liked || r?.liked || r?.plays);
-      const artistWeight = Math.max(-5, Math.min(6, (affinity.get(candidate.artistId) || 0) * 0.5));
-      const boosted=preferredArtists.has(candidate.artistId);
-      const genreMatch = genres.includes(candidate.genre);
-      const genreAffinity = learnedGenres.has(candidate.genre);
-      const moodMatch = mood !== "any" && candidate.mood === moods[mood];
-      const linked = Boolean(candidate.link);
-      const recent = r?.ms && now - r.at < 120 * 60_000;
-      const nearArtist = candidate.artistId && (candidate.artistId === currentArtist || recentArtists.has(candidate.artistId));
-      const score = (genreMatch ? 10 : genreAffinity ? 4 : 0) + (moodMatch ? 7 : 0) + (linked ? 3 : 0) + artistWeight + (boosted?9:0) +
-        (taste === "discover" ? (known ? -4 : 5) : taste === "favorites" ? (known ? 6 : -2) : (known ? 1 : 2)) +
-        (r?.liked || candidate.liked ? 2 : 0) - Math.min(r?.skips || 0, 5) * 2 -
-        (recent ? 18 : 0) - (nearArtist ? 9 : 0) + Math.random() * 1.5;
-      const reasons = [
-        boosted && "больше похожего по твоей отметке",
-        genreMatch && `жанровая подборка «${candidate.genre}»`,
-        !genreMatch && genreAffinity && `часто слушаешь «${candidate.genre}»`,
-        moodMatch && "подборка по настроению",
-        linked && `в подборке с «${candidate.link}»`,
-        artistWeight > 1 && "артист из твоего профиля",
-        (r?.liked || candidate.liked) && "из любимых треков",
-        !known && "новый для профиля трек"
-      ].filter(Boolean);
-      ranked.push({ ...candidate, score, reason: reasons.join(" · ") || "из истории QuickWave" });
-    }
-    return ranked.sort((a, b) => b.score - a.score)[0];
-  }
-
-  let round = 0;
-  async function feed(start = false) {
-    if (!active || busy || Date.now() < nextRetry) return;
-    busy = true;
-    const token = generation;
+  async function feed() {
+    if (busy || Date.now() < retry || (!active && !stale.length)) return
+    const signal = controller.signal
+    busy = true
     try {
-      const getQueue = S.Platform?.PlayerAPI?.getQueue;
-      const q = getQueue ? await timed(() => S.Platform.PlayerAPI.getQueue()).catch(() => null) : null;
-      if (token !== generation || !active) return;
-      const queued = Array.isArray(q?.queued) ? q.queued : null;
-      const next = S.Queue?.nextTracks;
-      const listed = queued || (Array.isArray(next) ? next : null);
-      const uriOf = item => item?.uri || item?.contextTrack?.uri;
-      if (pending && (!listed || listed.some(item => uriOf(item) === pending.uri) || Date.now() - pending.queuedAt < 12_000)) return;
-      pending = null;
-      loading = true;
-      emit();
-      if (!songSeed && (Date.now() >= refreshAt || !pool.length)) await refresh(profile.settings, round++, token);
-      if (token !== generation || !active) return;
-      const excluded = new Set((listed || []).map(uriOf));
-      excluded.add(S.Player.data?.item?.uri);
-      const pick = choose(excluded);
-      if (!pick) {
-        note = "Нет подходящих треков. Добавь любимые треки или попробуй другой жанр.";
-        nextRetry = Date.now() + 25_000;
-        if (start) active = false;
-        return;
+      while (stale.length) {
+        await withdraw(stale[0])
+        stale.shift()
       }
-      if (start && !S.Player.isPlaying?.() && queued?.length === 0) {
-        pending = { ...pick, queuedAt: Date.now() };
-        try { await S.Player.playUri(pick.uri); }
-        catch (error) { pending = null; throw error; }
-        if (token !== generation) return;
-        nextRetry = Date.now() + 1200;
-      } else {
-        await S.addToQueue([{ uri: pick.uri }]);
-        pending = { ...pick, queuedAt: Date.now() };
-        if (start && token === generation && !S.Player.isPlaying?.()) {
-          if (S.Player.data?.item) S.Player.play();
-          else S.Player.next();
+      signal.throwIfAborted()
+      if (!active) return
+      if (pending) {
+        if (Date.now() - pending.at < 15000) return
+        const queue = await readQueue()
+        signal.throwIfAborted()
+        if (!pending) return
+        if (queue.some((t) => t.uri === pending.uri)) {
+          pending.at = Date.now()
+          return
         }
+        pool = pool.filter((t) => t.uri !== pending.uri)
+        if (pending.direct) {
+          error = 'network'
+          retry = Date.now() + 15000
+          start = true
+          pending = null
+          return
+        }
+        pending = null
       }
-    } catch (error) {
-      if (token === generation) {
-        note = "Spotify не запустил трек или не принял очередь. QuickWave попробует снова.";
-        nextRetry = Date.now() + 15_000;
-        console.warn("[QuickWave]", error);
+      emit()
+      if (Date.now() > expires) pool = []
+      let ranked = []
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (!pool.length || attempt) {
+          const batch = await collect(p, round++, signal, seed).catch((e) => {
+            if (ranked.length) return []
+            throw e
+          })
+          signal.throwIfAborted()
+          pool = [...new Map([...pool, ...batch].map((t) => [t.uri, t])).values()].slice(-800)
+          expires = Date.now() + 240000
+        }
+        const queue = await readQueue()
+        signal.throwIfAborted()
+        diagnostics = []
+        ranked = rank(
+          p,
+          pool,
+          [...privateHistory.recent, ...queue, itemTrack(player.data?.item)].filter(Boolean),
+          (t, why) => {
+            if (diagnostics.length < 40) diagnostics.push([t.name, t.source, why])
+          },
+        )
+        if (
+          ranked.length &&
+          ((ranked.some((t) => t.known) && ranked.some((t) => !t.known)) || attempt >= 1 || seed)
+        )
+          break
+      }
+      if (!ranked.length) {
+        error = Date.now() < cooldown ? 'limit' : 'empty'
+        retry = error === 'empty' ? Infinity : cooldown
+        return
+      }
+      const pick = { ...ranked[0], at: Date.now(), direct: start }
+      pending = pick
+      try {
+        if (start) await player.playUri(pick.uri)
+        else await enqueue(pick)
+      } catch (e) {
+        if (pending === pick) pending = null
+        throw e
+      }
+      signal.throwIfAborted()
+      start = false
+      error = ''
+      failures = 0
+      sample()
+    } catch (e) {
+      if (!signal.aborted) {
+        error = Date.now() < cooldown ? 'limit' : e.message === 'queue' ? 'queue' : 'network'
+        retry = Math.max(cooldown, Date.now() + 15000)
       }
     } finally {
-      busy = false;
-      if (loading) { loading = false; emit(); }
+      busy = false
+      emit()
+      if (signal.aborted) void feed()
     }
   }
-
-  function init() {
-    S = globalThis.Spicetify;
-    if (!S?.Player?.addEventListener || !S?.Player?.getProgress || !S.LocalStorage || !S.addToQueue) {
-      setTimeout(init, 700);
-      return;
-    }
-    if (globalThis.QuickWave) return;
-    load();
-    globalThis.QuickWave = {
-      searchSongs,
-      playSongWave,
-      snapshot: () => ({
-        settings: profile.settings, active, songSeed, busy: loading, note, storageError, currentPick, pending,
-        count: Object.keys(profile.tracks).length,
-        plays: Object.values(profile.tracks).reduce((sum, r) => sum + r.plays, 0)
-      }),
-      subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-      toggle() {
-        if (active) {
-          active = false;
-          songSeed=null;
-          songPool=[];
-          generation++;
-          emit();
-          return;
-        }
-        active = true;
-        note = "";
-        nextRetry = 0;
-        emit();
-        void feed(true);
-      },
-      settings(patch) {
-        if (patch.learn === false && !privateSession()) finish(false);
-        if ("learn" in patch) { session = null; cache.delete("library"); }
-        profile.settings = { ...profile.settings, ...patch };
-        generation++;
-        refreshAt = 0;
-        nextRetry = 0;
-        round = 0;
-        save();
-        emit();
-        void feed();
-      },
-      reset() {
-        session = null;
-        profile = { ...newProfile(), settings: profile.settings };
-        generation++;
-        refreshAt = 0;
-        pool = [];
-        cache.clear();
-        savedCursor = 0;
-        save();
-        emit();
-      }
-    };
-    if(typeof fetch==="function" && typeof S.showNotification==="function"){
-      globalThis.QuickWave.startupRelease=fetch("https://raw.githubusercontent.com/stasspasjuk-rgb/QuickWave/main/release.json",{signal:AbortSignal.timeout(12000)})
-        .then(response=>{
-          if(!response.ok)throw new Error();
-          return response.json();
-        }).then(release=>{
-          if(release.draft||release.prerelease||!/^v\d+\.\d+\.\d+$/.test(release.tag))throw new Error();
-          const installed=[2,5,3];
-          const remote=release.tag.slice(1).split(".").map(Number);
-          const first=remote.findIndex((value,index)=>value!==installed[index]);
-          const update=first>=0&&remote[first]>installed[first]?release.tag:null;
-          S.showNotification(update?"Доступна новая версия QuickWave "+update.slice(1)+". Открой QuickWave, чтобы обновить.":"Установлена последняя версия QuickWave");
-          return update;
-        }).catch(()=>null);
-    }
-    if(S.Playbar?.Button && S.Platform?.History?.push){
-      new S.Playbar.Button("Открыть QuickWave",'<path d="M2 12h4l3-7 5 14 4-10 2 3h2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',()=>{
-        const history=S.Platform.History;
-        if(history.location?.pathname!=="/quickwave")history.push("/quickwave");
-      });
-    }
-    if(S.Playbar?.Widget){
-      const feedback=new S.Playbar.Widget("Больше похожих",'<path d="M12 4v16M4 12h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',()=>{
-        const track=itemTrack(S.Player.data?.item);
-        if(!track||privateSession())return;
-        const item=row(track);
-        item.more=!item.more;
-        item.at=Date.now();
-        feedback.active=item.more;
-        refreshAt=0;
-        save();
-        emit();
-        S.showNotification?.(item.more?"Будет больше похожих треков":"Отметка снята");
-      });
-      const updateFeedback=()=>{
-        const uri=S.Player.data?.item?.uri;
-        feedback.disabled=!trackUri.test(uri);
-        feedback.active=Boolean(profile.tracks[uri]?.more);
-      };
-      updateFeedback();
-      S.Player.addEventListener("songchange",updateFeedback);
-    }
-    function registerSongMenu() {
-      if (!S.ContextMenu?.Item) {
-        if (typeof document !== "undefined") setTimeout(registerSongMenu, 800);
-        return;
-      }
-      const launch = async uri => {
-        try {
-          await playSongWave(uri);
-          S.showNotification?.("Волна по песне включена");
-        } catch {
-          S.showNotification?.("Не удалось включить волну по песне", true);
-        }
-      };
-      const trackFromMenu = (props, target) => {
-        const uris = S.ContextMenuV2.parseProps?.(props)?.[0];
-        if (uris?.length) return uris.length === 1 && trackUri.test(uris[0]) ? uris[0] : null;
-        const playerArea = target?.closest?.('.main-nowPlayingBar-nowPlayingBar, .Root__now-playing-bar, [data-testid="now-playing-widget"]');
-        const uri = S.Player.data?.item?.uri;
-        return playerArea && trackUri.test(uri) ? uri : null;
-      };
-      if (S.ContextMenuV2?.Item) {
-        new S.ContextMenuV2.Item({
-          children: "Волна по песне",
-          shouldAdd: (props, trigger, target) => Boolean(trackFromMenu(props, target)),
-          onClick: ({props, target}) => {
-            const uri = trackFromMenu(props, target);
-            if (uri) void launch(uri);
-          }
-        }).register();
-      } else {
-        new S.ContextMenu.Item("Волна по песне", ([uri]) => launch(uri),
-          uris => uris.length === 1 && trackUri.test(uris[0])).register();
-      }
-    }
-    registerSongMenu();
-    S.Player.addEventListener("songchange", () => { sample(); void feed(); });
-    S.Player.addEventListener("onplaypause", sample);
-    setInterval(() => { sample(); void checkSaved(); void feed(); }, 2200);
-    globalThis.addEventListener?.("pagehide", () => {
-      if (profile.settings.learn && !privateSession()) finish(false);
-    });
-    sample();
+  function stop() {
+    active = false
+    start = false
+    seed = null
+    invalidate()
+    if (repeat != null && player.getRepeat?.() === 0) player.setRepeat?.(repeat)
+    repeat = null
+    emit()
+    void feed()
   }
+  function launch(uri) {
+    invalidate()
+    seed = uri
+    active = start = true
+    if (player.getRepeat?.() === 2) {
+      repeat = 2
+      player.setRepeat(0)
+    }
+    emit()
+    void feed()
+  }
+  function settings(patch) {
+    if ('mode' in patch || 'novelty' in patch) p.mix = []
+    if ('learn' in patch) {
+      session = null
+      cache.delete('https://api.spotify.com/v1/me/player/recently-played?limit=50')
+    }
+    p = { ...p, ...patch }
+    if (Object.keys(patch).some((k) => !['auto', 'lang', 'debug'].includes(k))) invalidate()
+    save()
+    void feed()
+  }
+  function feedback(kind) {
+    if (!current || privateSession()) return
+    const r = row(p, current)
+    if (kind === 'artist') p.banned.push(current.artistId)
+    else if (kind === 'track') p.blocked.push(...identities(current))
+    else {
+      r[kind] = !r[kind]
+      if (kind === 'liked' && r.liked) r.down = false
+      if (kind === 'down' && r.down) r.liked = false
+    }
+    const skip = kind === 'artist' || kind === 'track' || (kind === 'down' && r.down)
+    invalidate()
+    save()
+    if (skip && active) launch(seed)
+    else void feed()
+  }
+  function reset(all) {
+    session = null
+    cache.clear()
+    if (all) {
+      stop()
+      for (const k of [key, oldKey, 'quickwave:theme', 'quickwave:background', 'quickwave:wave-color'])
+        store.remove(k)
+      p = defaults()
+      privateHistory.recent = []
+      current = null
+      update = null
+      storageError = false
+      emit()
+    } else {
+      p.tracks = Object.fromEntries(
+        Object.values(p.tracks)
+          .filter((r) => r.liked || r.down || r.more)
+          .map((r) => [r.uri, { ...stamp(r), liked: r.liked, down: r.down, more: r.more }]),
+      )
+      invalidate()
+      save()
+      void feed()
+    }
+  }
+  const check = async () => {
+    update = await checkUpdate()
+    emit()
+    return update
+  }
+  globalThis.QuickWave = {
+    snapshot,
+    settings,
+    reset,
+    feedback,
+    launch,
+    stop,
+    artists,
+    filters,
+    check,
+    songs: async (q, signal) => (await search('track', q, signal)).map(itemTrack).filter(Boolean),
+    subscribe(fn) {
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    },
+  }
+  const tick = () => {
+    sample()
+    if (!pending || Date.now() - pending.at > 15000) void feed()
+  }
+  const online = () => {
+    retry = 0
+    void feed()
+  }
+  const interval = setInterval(tick, 1200)
+  player.addEventListener('songchange', tick)
+  player.addEventListener('onplaypause', sample)
+  globalThis.addEventListener('online', online)
+  globalThis.addEventListener(
+    'pagehide',
+    () => {
+      clearInterval(interval)
+      controller.abort()
+      player.removeEventListener('songchange', tick)
+      player.removeEventListener('onplaypause', sample)
+      globalThis.removeEventListener('online', online)
+      if (session && p.learn && !privateSession()) {
+        finish(p, session, false)
+        save()
+      }
+      listeners.clear()
+    },
+    { once: true },
+  )
+  if (p.auto)
+    check()
+      .then((u) => {
+        if (u) S.showNotification?.('QuickWave ' + u.tag)
+      })
+      .catch(() => {})
+  if (S.ContextMenu?.Item && S.Platform.History)
+    new S.ContextMenu.Item(
+      p.lang === 'ru' ? 'Волна по песне' : 'Track wave',
+      ([uri]) => {
+        S.Platform.History.push('/quickwave')
+        if (p.ready) launch(uri)
+      },
+      (uris) => uris.length === 1 && trackUri.test(uris[0]),
+    ).register()
+  sample()
+}
+init()
 
-  init();
 })();
