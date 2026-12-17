@@ -2,6 +2,7 @@ name: Build QuickWave
 on:
   workflow_dispatch:
   push:
+    branches: ['feature/quickwave-3']
     tags: ['v*']
 permissions:
   contents: read
