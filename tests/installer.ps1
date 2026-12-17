@@ -13,14 +13,14 @@ $other=@(spicetify config custom_apps | Where-Object {$_ -ne 'quickwave'})
 & $script -Action Remove -NoRestart | Out-Null
 Assert-Result (!(Test-Path "$app\manifest.json")) 'remove'
 & $script -Action Repair -NoRestart -Bundle $Bundle | Out-Null
-Assert-Result ((Read-Version) -eq '3.0.1') 'repair'
+Assert-Result ((Read-Version) -eq '3.0.2') 'repair'
 $bad=Join-Path $root ('bad-'+[guid]::NewGuid())
 New-Item $bad -ItemType Directory|Out-Null
 Copy-Item "$Bundle\release.json" $bad
 Set-Content "$bad\QuickWave-CustomApp.zip" 'invalid'
 try{& $script -Action Repair -NoRestart -Bundle $bad | Out-Null;throw 'Accepted invalid ZIP'}
 catch{if($_.Exception.Message -notmatch 'SHA-256'){throw}}
-Assert-Result ((Read-Version) -eq '3.0.1') 'corrupt download rejected'
+Assert-Result ((Read-Version) -eq '3.0.2') 'corrupt download rejected'
 $before=(Get-FileHash "$app\index.js").Hash
 $cts=New-Object Threading.CancellationTokenSource
 try{
@@ -31,3 +31,10 @@ try{
 }catch{if(!$cts.IsCancellationRequested -or $_.Exception.Message -eq 'Cancellation ignored'){throw}}
 Assert-Result (((Get-FileHash "$app\index.js").Hash -eq $before) -and (Test-Path "$root\Spotify\Apps\xpui\spicetify-routes-quickwave.js")) 'cancel after mutation rolls back'
 Assert-Result (($other -join '|') -eq (@(spicetify config custom_apps | Where-Object {$_ -ne 'quickwave'}) -join '|')) 'other app list preserved'
+
+$result=& $script -Action Maintain -NoRestart -Bundle $Bundle
+Assert-Result ($result -contains 'QuickWave is current') 'healthy installation skipped'
+$route="$root\Spotify\Apps\xpui\spicetify-routes-quickwave.js"
+Set-Content -LiteralPath $route -Value 'corrupt'
+& $script -Action Maintain -NoRestart -Bundle $Bundle | Out-Null
+Assert-Result ([IO.File]::ReadAllText($route).Contains([IO.File]::ReadAllText("$app\index.js").Trim())) 'background repair'

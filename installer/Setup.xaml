@@ -24,7 +24,7 @@
   <Grid.Background><RadialGradientBrush Center=".53,.6" GradientOrigin=".53,.6" RadiusX=".58" RadiusY=".46"><GradientStop Color="#52213E"/><GradientStop Color="#111116" Offset="1"/></RadialGradientBrush></Grid.Background>
   <Canvas x:Name="Ribbon" Width="560" Height="176" IsHitTestVisible="False"/>
   <Grid VerticalAlignment="Top" Margin="26,20,26,0">
-   <StackPanel Orientation="Horizontal"><Image x:Name="Brand" Width="38" Height="38"/><TextBlock VerticalAlignment="Center" FontSize="21" FontWeight="Bold" Margin="10,0,0,0">QuickWave</TextBlock><TextBlock Margin="9,4,0,0" Foreground="#C3BFD4" VerticalAlignment="Center" FontSize="13">3.0.1</TextBlock></StackPanel>
+   <StackPanel Orientation="Horizontal"><Image x:Name="Brand" Width="38" Height="38"/><TextBlock VerticalAlignment="Center" FontSize="21" FontWeight="Bold" Margin="10,0,0,0">QuickWave</TextBlock><TextBlock Margin="9,4,0,0" Foreground="#C3BFD4" VerticalAlignment="Center" FontSize="13">3.0.2</TextBlock></StackPanel>
    <Button x:Name="Locale" HorizontalAlignment="Right" FontSize="13" Padding="14,7"/>
   </Grid>
  </Grid>
@@ -37,6 +37,7 @@
    </Border>
    <TextBlock x:Name="Percent" HorizontalAlignment="Right" FontWeight="SemiBold"/>
   </Grid>
+  <CheckBox x:Name="Automatic" Foreground="#E1D9FF" Margin="2,0,0,16" VerticalContentAlignment="Center"/>
   <Button x:Name="Install" Padding="20,15" Foreground="#181320" FontSize="16" Background="#F4EFFF"/>
   <Grid Margin="0,10,0,16">
    <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="10"/><ColumnDefinition/></Grid.ColumnDefinitions>

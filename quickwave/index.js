@@ -777,12 +777,12 @@ function Settings({ api, state, T, open }) {
     (p.banned.length > 0 || p.blocked.length > 0) &&
       confirmAction(T('Снять блокировки', 'Clear blocks'), () => set({ banned: [], blocked: [] })),
     section(
-      'QuickWave 3.0.1',
+      'QuickWave 3.0.2',
       flag(T('Учиться на прослушиваниях Spotify', 'Learn from Spotify playback'), p.learn, (learn) =>
         set({ learn }),
       ),
       p.learn && h('p', null, T('Сигналов для обучения · ', 'Learning signals · ') + (p.model?.count || 0)),
-      flag(T('Проверять обновления', 'Check automatically'), p.auto, (auto) => set({ auto })),
+      flag(T('Показывать уведомления об обновлениях', 'Show update notifications'), p.auto, (auto) => set({ auto })),
       btn(T('Проверить сейчас', 'Check now'), async () => {
         try {
           notify((await api.check()) ? '' : T('Обновлений нет', 'Up to date'))

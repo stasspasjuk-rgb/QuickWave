@@ -14,7 +14,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using Path=System.IO.Path;
-[assembly:AssemblyVersion("3.0.1.0")]
+[assembly:AssemblyVersion("3.0.2.0")]
 [assembly:AssemblyProduct("QuickWave")]
 [assembly:AssemblyTitle("QuickWave Setup")]
 [assembly:System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
@@ -22,6 +22,9 @@ class Setup : Window {
     bool ru=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName=="ru", working, failed, done;
     string action="Install";
     readonly TextBlock detail,heading,percent;
+    readonly CheckBox automatic;
+    bool enableAuto;
+    static readonly string LocalDir=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"QuickWave");
     readonly TextBox log;
     readonly Button install, repair, remove, language, cancel, details;
     readonly Grid view,meter;
@@ -32,6 +35,7 @@ class Setup : Window {
         return (TElement)view.FindName(name);
     }
     void Translate(){
+        automatic.Content=T("Автообновление и восстановление при закрытом Spotify","Update and repair automatically when Spotify is closed");
         language.Content=ru?"EN":"RU";
         install.Content=failed?T("Повторить","Retry"):T("Установить QuickWave","Install QuickWave");
         repair.Content=T("Восстановить","Repair");remove.Content=T("Удалить","Uninstall");
@@ -41,8 +45,8 @@ class Setup : Window {
             failed?T("Установка прервана","Setup interrupted"):
             done?T("Готово","All done"):T("Моя волна в Spotify","My Wave in Spotify");
         if(!working&&!failed&&!done)detail.Text=T(
-          "Настроим Spicetify и перезапустим Spotify. Если Spicetify ещё нет, загрузим его с GitHub. Старый помощник обновлений QuickWave будет заменён.",
-          "We’ll set up Spicetify, replace QuickWave’s legacy updater and restart Spotify. If needed, we’ll download Spicetify from GitHub.");
+          "Настроим Spicetify и перезапустим Spotify. Если Spicetify ещё нет, загрузим его с GitHub. Фоновая проверка по желанию выполняется раз в час.",
+          "We’ll set up Spicetify from GitHub if needed and restart Spotify. Optional background checks run hourly.");
     }
     void Animate(){
         var canvas=Part<Canvas>("Ribbon");
@@ -98,6 +102,8 @@ class Setup : Window {
             var frames=new IconBitmapDecoder(stream,BitmapCreateOptions.PreservePixelFormat,BitmapCacheOption.OnLoad).Frames;
             Icon=frames[2];Part<Image>("Brand").Source=frames[5];
         }
+        automatic=Part<CheckBox>("Automatic");
+        automatic.IsChecked=File.Exists(Path.Combine(LocalDir,"automatic.on"));
         heading=Part<TextBlock>("Heading");detail=Part<TextBlock>("Detail");percent=Part<TextBlock>("Percent");
         log=Part<TextBox>("Log");meter=Part<Grid>("Meter");
         scale=(ScaleTransform)Part<Border>("Progress").RenderTransform;
@@ -135,7 +141,7 @@ class Setup : Window {
         log.AppendText(line+Environment.NewLine);log.ScrollToEnd();
     }
     void Begin(string op){
-        working=true;action=op;cancelSource=new CancellationTokenSource();
+        enableAuto=automatic.IsChecked==true;automatic.IsEnabled=false;working=true;action=op;cancelSource=new CancellationTokenSource();
         install.IsEnabled=repair.IsEnabled=remove.IsEnabled=language.IsEnabled=false;
         scale.BeginAnimation(ScaleTransform.ScaleXProperty,null);
         percent.Text="0%";meter.Visibility=Visibility.Visible;log.Clear();Translate();
@@ -159,7 +165,7 @@ class Setup : Window {
             using(var reader=new StreamReader(Resource("Update.ps1"))){
                 ps.AddScript(reader.ReadToEnd()).AddParameter("Action",action).AddParameter("Bundle",dir)
                   .AddParameter("Setup",Assembly.GetExecutingAssembly().Location).AddParameter("Language",ru?"ru":"en")
-                  .AddParameter("Cancellation",cancelSource.Token);
+                  .AddParameter("AutoUpdate",enableAuto).AddParameter("Cancellation",cancelSource.Token);
                 output.DataAdded+=(s,e)=>{var line=Convert.ToString(output[e.Index]);Dispatcher.BeginInvoke(new Action(()=>Report(line)));};
                 input.Complete();
                 ps.EndInvoke(ps.BeginInvoke<PSObject,PSObject>(input,output));
@@ -169,7 +175,7 @@ class Setup : Window {
         finally{
             try{if(Directory.Exists(dir))Directory.Delete(dir,true);}catch(IOException){}
             Dispatcher.BeginInvoke(new Action(()=>{
-                working=false;failed=error!=null;
+                automatic.IsEnabled=true;working=false;failed=error!=null;
                 install.IsEnabled=repair.IsEnabled=remove.IsEnabled=language.IsEnabled=cancel.IsEnabled=true;
                 done=!failed; if(error!=null){Report(error);log.Visibility=Visibility.Visible;} Translate();
                 detail.Text=failed?(cancelSource.IsCancellationRequested?T("Отменено","Cancelled"):T("Ошибка. Подробности ниже.","Failed. See the log below.")):
@@ -177,10 +183,32 @@ class Setup : Window {
             }));
         }
     }
+    static void Maintain(){
+        string dir=Path.Combine(Path.GetTempPath(),"QuickWave-"+Guid.NewGuid());
+        string logPath=Path.Combine(LocalDir,"maintenance.log");
+        try {
+            if(!File.Exists(Path.Combine(LocalDir,"automatic.on")))return;
+            Extract(dir);
+            using(var ps=PowerShell.Create())
+            using(var reader=new StreamReader(Resource("Update.ps1"))){
+                ps.AddScript(reader.ReadToEnd()).AddParameter("Action","Maintain")
+                  .AddParameter("Bundle",dir).AddParameter("NoRestart",true);
+                var result=ps.Invoke();
+                if(ps.HadErrors && ps.Streams.Error.Count>0)throw new Exception(ps.Streams.Error[0].ToString());
+                File.WriteAllText(logPath,DateTime.Now+Environment.NewLine+String.Join(Environment.NewLine,result));
+            }
+        } catch(Exception ex){
+            Environment.ExitCode=1;
+            try{File.WriteAllText(logPath,DateTime.Now+" "+ex.GetBaseException().Message);}catch(IOException){}
+        } finally {
+            try{if(Directory.Exists(dir))Directory.Delete(dir,true);}catch(IOException){}
+        }
+    }
     [STAThread] static void Main(string[] args){
         bool first;
         using(var guard=new Mutex(true,@"Local\QuickWaveSetup",out first)){
             if(!first)return;
+            if(args.Length==1 && args[0]=="--maintenance"){Maintain();return;}
             AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges",false);
             new Application().Run(new Setup(args.Length==1?args[0].TrimEnd('/'):""));
         }

@@ -1,6 +1,6 @@
 ﻿param(
- [ValidateSet('Install','Update','Repair','Remove')] [string]$Action='Update',
- [switch]$Install,[string]$Bundle,[string]$Setup,[switch]$NoRestart,
+ [ValidateSet('Install','Update','Repair','Remove','Maintain')] [string]$Action='Update',
+ [bool]$AutoUpdate=$false,[switch]$Install,[string]$Bundle,[string]$Setup,[switch]$NoRestart,
  [string]$Language='en',[Threading.CancellationToken]$Cancellation=[Threading.CancellationToken]::None
 )
 $ErrorActionPreference='Stop'
@@ -90,7 +90,56 @@ function Set-QuickWaveProtocol {
  New-ItemProperty $key -Name 'URL Protocol' -Value '' -Force | Out-Null
  Set-Item "$key\shell\open\command" -Value ('"'+$target+'" "%1"')
 }
+function Set-QuickWaveSchedule([bool]$Enabled) {
+ $local=Join-Path $env:LOCALAPPDATA 'QuickWave'
+ $target=Join-Path $local 'QuickWave-Setup.exe'
+ $enabledFile=Join-Path $local 'automatic.on'
+ $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+ $name="QuickWave Updater $sid"
+ $service=New-Object -ComObject 'Schedule.Service'
+ $service.Connect()
+ $folder=$service.GetFolder('\')
+ if(!$Enabled){
+   if(Test-Path $enabledFile){Remove-Item -LiteralPath $enabledFile}
+   if($folder.GetTasks(1) | Where-Object Name -eq $name){$folder.DeleteTask($name,0)}
+   return
+ }
+ if(!(Test-Path $target)){throw 'Install QuickWave Setup first'}
+ $task=$service.NewTask(0)
+ $task.RegistrationInfo.Description='Check stable QuickWave releases and repair QuickWave while Spotify is closed.'
+ $task.Settings.StartWhenAvailable=$true
+ $task.Settings.DisallowStartIfOnBatteries=$false
+ $task.Settings.StopIfGoingOnBatteries=$false
+ $task.Settings.ExecutionTimeLimit='PT15M'
+ $task.Settings.MultipleInstances=2
+ $task.Principal.UserId=$sid
+ $task.Principal.LogonType=3
+ $task.Principal.RunLevel=0
+ $trigger=$task.Triggers.Create(1)
+ $trigger.StartBoundary=(Get-Date).AddMinutes(5).ToString('s')
+ $trigger.Repetition.Interval='PT1H'
+ $exec=$task.Actions.Create(0)
+ $exec.Path=$target
+ $exec.Arguments='--maintenance'
+ $folder.RegisterTaskDefinition($name,$task,6,$sid,$null,3,$null) | Out-Null
+ [IO.File]::WriteAllText($enabledFile,'enabled')
+}
+function Test-QuickWaveFiles {
+ try {
+   $route="$spotify\Apps\xpui\spicetify-routes-quickwave"
+   $index=[IO.File]::ReadAllText("$app\index.js").Trim()
+   if(!$index -or ![IO.File]::ReadAllText("$route.js").Contains($index)){return $false}
+   foreach($pair in @(@("$route.json",'manifest.json'),@("$route.css",'style.css'),@("$spotify\Apps\xpui\Extensions\quickwave\quickwave.js",'quickwave.js'))){
+     if((Get-QuickWaveHash $pair[0]) -ne (Get-QuickWaveHash "$app\$($pair[1])")){return $false}
+   }
+   return $true
+ }catch{return $false}
+}
+function Test-SpotifyBusy {
+ return ($Action -eq 'Maintain' -and [Diagnostics.Process]::GetProcessesByName('Spotify').Length -gt 0)
+}
 function Invoke-QuickWave {
+ if(Test-SpotifyBusy){Write-Output 'Deferred: Spotify is running';return}
  Stage 5 'Проверяем Spotify Desktop' 'Checking Spotify Desktop'
  $spotify=Join-Path $env:APPDATA 'Spotify'
  $cliFolder=Join-Path $env:LOCALAPPDATA 'spicetify'
@@ -128,10 +177,21 @@ function Invoke-QuickWave {
    Write-Output "Spicetify $cliVersion"
    $ini=Get-Content -LiteralPath $config -Raw
    $matched=$ini -match ('(?m)^version\s*=\s*'+[regex]::Escape($v)+'(\.|$)') -and $ini -match ('(?m)^with\s*=\s*'+[regex]::Escape($cliVersion)+'\s*$')
-   if(!$matched -and [version]($v.Split('.')[0..2] -join '.') -gt [version]'1.3.9'){
-     $info=Get-Remote "https://api.github.com/repos/spicetify/cli/releases/tags/v$cliVersion"
-     if($info.body -notmatch 'Windows/Microsoft Store[^\n]+->\D+(\d+\.\d+\.\d+)' -or [version]$Matches[1] -lt [version]($v.Split('.')[0..2] -join '.')){
-       throw (Localize "Spotify $v вне диапазона Spicetify $cliVersion. Дождитесь совместимой версии на spicetify.app." "Spotify $v exceeds Spicetify $cliVersion support. Check spicetify.app for an update.")
+   $stock=Test-Path "$spotify\Apps\xpui.spa"
+   $prepare=$stock -or !$matched -or !(Test-Path "$base\Backup\xpui.spa")
+   if($prepare){
+     $prefs=Get-Content "$spotify\prefs" | Where-Object {$_ -like 'app.last-launched-version=*'} | Select-Object -Last 1
+     if($prefs -notmatch ('^app.last-launched-version="'+[regex]::Escape($v)+'(\.|")')){
+       throw (Localize 'Откройте обновлённый Spotify один раз и закройте его. Затем повторите восстановление.' 'Open the updated Spotify once, close it, then retry repair.')
+     }
+     # Only extend official compatibility to the exact Windows build verified in the isolated profile.
+     $tested=$cliVersion -eq '2.46.7' -and $v -in '1.3.13.2972','1.3.14.3042'
+     $build=[version]($v.Split('.')[0..2] -join '.')
+     if(!$matched -and !$tested -and ($build -gt [version]'1.3.9' -or [version]$cliVersion -lt [version]'2.46.7')){
+       $info=Get-Remote "https://api.github.com/repos/spicetify/cli/releases/tags/v$cliVersion"
+       if($info.body -notmatch 'Windows/Microsoft Store[^\n]+->\D+(\d+\.\d+\.\d+)' -or [version]$Matches[1] -lt $build){
+         throw (Localize "Связка Spotify $v и Spicetify $cliVersion пока не проверена. Обновите Spicetify." "Untested Spotify $v and Spicetify $cliVersion pair. Update Spicetify.")
+       }
      }
    }
    Stage 32 'Проверяем версию QuickWave' 'Checking QuickWave release'
@@ -141,12 +201,16 @@ function Invoke-QuickWave {
      $version=Read-Release $meta
      Copy-Item "$Bundle\QuickWave-CustomApp.zip" $zip
    }
-   if(!$Bundle -or $Action -ne 'Repair' -or $installed -gt $version){
+   if(!$Bundle -or $Action -ne 'Repair' -or $installed -gt $version) {
      try{
        $remote=Get-Remote 'https://api.github.com/repos/stasspasjuk-rgb/QuickWave/releases/latest'
-       if($remote.tag_name -notmatch '^v\d+\.\d+\.\d+$'){throw 'Invalid tag'}
+       if($remote.draft -or $remote.prerelease -or $remote.tag_name -notmatch '^v\d+\.\d+\.\d+$'){throw 'Invalid tag'}
        $remoteVersion=[version]$remote.tag_name.Substring(1)
      }catch{if(!$Bundle -or $Action -eq 'Update'){throw};Write-Output 'Using verified bundled release'}
+     if($Action -eq 'Maintain' -and !$prepare -and $ini -match '(?m)^custom_apps\s*=.*\bquickwave\b' -and $installed -and $installed -ge $version -and $installed -ge $remoteVersion -and (Test-QuickWaveFiles)){
+       Write-Output 'QuickWave is current'
+       return
+     }
      if(!$Bundle -or $remoteVersion -gt $version){
        $url="https://github.com/stasspasjuk-rgb/QuickWave/releases/download/$($remote.tag_name)"
        $meta=Get-Remote "$url/release.json"
@@ -165,17 +229,25 @@ function Invoke-QuickWave {
    $source="$temp\unpacked\quickwave"
    foreach($file in $files){if(!(Get-Item "$source\$file").Length){throw "Missing $file"}}
    if((Get-Content "$source\manifest.json" -Raw|ConvertFrom-Json).version -ne $version.ToString()){throw 'Invalid version'}
-   if(!$matched -or !(Test-Path "$base\Backup\xpui.spa")){
-     Stage 52 'Подготавливаем Spotify' 'Preparing Spotify'
-     Invoke-Cli -n backup
-   }
  }
+ if(Test-SpotifyBusy){Write-Output 'Deferred: Spotify is running';return}
  Stage 60 'Создаём резервную копию' 'Creating backup'
  $backup=Join-Path $base ('QuickWaveBackups\'+[guid]::NewGuid())
  New-Item -ItemType Directory -Path $backup -Force | Out-Null
  Copy-Item -LiteralPath $config -Destination "$backup\config.ini"
  foreach($file in $files){if(Test-Path "$app\$file"){Copy-Item -LiteralPath "$app\$file" -Destination $backup}}
  Write-Output $backup
+ if($Action -ne 'Remove' -and $prepare){
+   Stage 64 'Обновляем резервную копию Spotify' 'Refreshing Spotify backup'
+   if($stock){
+     New-Item -ItemType Directory -Path "$backup\stock" | Out-Null
+     Copy-Item "$spotify\Apps\*.spa" "$backup\stock"
+   }
+   Invoke-Cli -n backup
+   if(!(Test-Path "$base\Backup\xpui.spa") -or (Get-Content $config -Raw) -notmatch ('(?m)^version\s*=\s*'+[regex]::Escape($v)+'(\.|$)')){throw 'Spotify backup did not refresh'}
+   Copy-Item -LiteralPath $config -Destination "$backup\config.ini" -Force
+ }
+ if(Test-SpotifyBusy){Write-Output 'Deferred: Spotify is running';return}
  try{
    Stage 70 'Настраиваем Custom App' 'Configuring Custom App'
    if($Action -eq 'Remove'){
@@ -189,20 +261,15 @@ function Invoke-QuickWave {
    Stage 80 'Применяем изменения' 'Applying changes'
    Invoke-Cli -n apply
    if($Action -ne 'Remove'){
-     $xpui="$spotify\Apps\xpui"
-     if(!(Test-Path "$xpui\spicetify-routes-quickwave.js") -or
-       (Get-Content "$xpui\spicetify-routes-quickwave.json" -Raw|ConvertFrom-Json).version -ne $version.ToString() -or
-       (Get-QuickWaveHash "$xpui\Extensions\quickwave\quickwave.js") -ne (Get-QuickWaveHash "$app\quickwave.js")){
+     if(!(Test-QuickWaveFiles)){
        throw 'Spicetify did not load QuickWave'
      }
    }
    Stage 93 'Завершаем настройку' 'Finalizing'
    if(!$NoRestart){
      Set-QuickWaveProtocol
-     $taskName='QuickWave Updater '+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-     if(Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -eq $taskName){
-       Stop-ScheduledTask -TaskName $taskName
-       Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
+     if($Setup -or $Action -eq 'Remove'){
+       Set-QuickWaveSchedule ($AutoUpdate -and $Action -ne 'Remove')
      }
      Invoke-Cli restart
    }
@@ -213,7 +280,9 @@ function Invoke-QuickWave {
      if(Test-Path "$backup\$file"){Copy-Item -LiteralPath "$backup\$file" -Destination $app -Force}
      elseif(Test-Path "$app\$file"){Remove-Item -LiteralPath "$app\$file"}
    }
-   Invoke-Cli -n apply
+   if(Test-Path "$backup\stock"){
+     Copy-Item "$backup\stock\*.spa" "$spotify\Apps" -Force
+   }else{Invoke-Cli -n apply}
    throw
  }
  Write-Output '#100 OK'
